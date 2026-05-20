@@ -1,0 +1,256 @@
+\documentclass[sigconf]{acmart}
+
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{balance}
+
+% Copyright
+\setcopyright{none}
+\acmConference{}{}{}
+\acmYear{}
+\acmDOI{}
+\acmISBN{}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\begin{document}
+
+\title{LightReviewGNN: A Pruned, Semantically-Enhanced Graph Neural Network for Recommendation}
+
+\author{my name}
+\affiliation{%
+  \institution{My University}
+  \city{New York}
+  \country{United States}
+}
+\email{my email}
+
+
+\begin{abstract}
+Graph Neural Networks (GNNs) have become very popular for collaborative filtering on recommender systems. However, they suffer from scalability issues and often ignore the signals presented by user-generated reviews. Moreover, cold-start items with no interaction history remain a challenge. In this paper,\textbf{LightReviewGNN} is introduced, a unified framework that combines the efficiency of structured pruning with the semantic power of Large Language Models (LLMs) and review-aware graph augmentation. To maintain scalability, LightGNN’s \cite{lightgnn} learnable pruning mechanism is integrated, which iteratively removes redundant edges and noisy embeddings while preserving accuracy through knowledge distillation. 
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+
+Recommender systems are essential for personalizing user experience on digital platforms. Among various techniques, Graph Neural Networks (GNNs) have demonstrated remarkable performance by modeling user–item interactions as a bipartite graph and performing high-order message passing \cite{lightgcn, wang2019neural}. However, existing GNN-based recommenders face three critical limitations:
+
+\textbf{(i) Cold-start problem.} New items which have no historical information cannot be accurately represented. This leads to randomness of whether new items will be presented the chance to be added to interactions.
+
+\textbf{(ii) Ignorance of review text.} Most GNN recommenders treat all interactions equally, overlooking the feedback contained in user-written reviews and other such text-based information. Reviews provide explicit signals about user preferences and item characteristics that can improve representation quality.
+
+\textbf{(iii) Scalability and noise.} Real-world interaction graphs are massive and contain noisy or redundant edges. GNNs become computationally expensive, to the point where they are not practical to use. Performance has been shown to degrade when irrelevant interactions are present. Pruning methods like LightGNN \cite{lightgnn} address efficiency but do not incorporate textual semantics.
+
+To tackle these challenges simultaneously, I will use \textbf{LightReviewGNN}, a novel framework that integrates three key ideas:
+
+\begin{itemize}
+    \item \textbf{LLM-based semantic initialization:} A pre-trained Large Language Model (e.g., BERT) is used to encode item descriptions into dense vectors, which are then projected into the GNN’s embedding space. This gives every item meaningful initial representations, which will improve cold-start performance. Possibly this will also improve overall performance and reduce training time.
+    \item \textbf{Review-augmented graph edges:} A second type of edge will be added to the graph, called graph—review edges, which carry review-specific embeddings. During message passing, review information is added to the item embedding, allowing the model to capture explicit user opinions.
+    \item \textbf{Learnable pruning with knowledge distillation:} Building upon LightGNN \cite{lightgnn}, learnable importance weights are added to every edge and embedding dimension. The model is trained with a multi-objective loss that includes Bayesian Personalized Ranking (BPR), review alignment, and hierarchical knowledge distillation, after which less important components are progressively pruned. This yields a highly compact yet accurate model.
+\end{itemize}
+
+The main contributions are:
+
+\begin{itemize}
+    \item A unified architecture that injects LLM-derived semantic knowledge into a prunable GNN through both item initialization and review edges.
+    \item An extension of LightGNN’s pruning framework to handle multiple edge types and incorporate review alignment as an auxiliary signal for importance estimation.
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{GNN-based Recommender Systems}
+Graph Neural Networks have been widely adopted for collaborative filtering \cite{GGNReview1, GGNReview2}. Early works like NGCF \cite{wang2019neural} and GCMC \cite{berg2017graph} applied graph convolutions to user–item graphs. LightGCN \cite{lightgcn} simplified the architecture by removing nonlinear transformations, showing that linear propagation suffices. Subsequent models incorporated self-supervised learning (e.g., SGL \cite{wu2021self}, SimGCL \cite{yu2022graph}) to improve robustness and uniformity. However, these methods do not leverage review text and suffer from scalability issues.
+
+\subsection{LLMs for Cold-Start Recommendation}
+Recent research has explored using LLMs to generate initial embeddings for cold-start items. Recent work further demonstrates that textual embeddings can bootstrap recommendation performance without any interactions. Our work adopts a similar projection technique but integrates it into a prunable GNN with review-aware edges.
+
+\subsection{Model Compression for GNNs}
+To reduce GNN complexity, techniques like random sampling (e.g., PinSage \cite{ying2018graph}) and knowledge distillation (e.g., GLNN \cite{zhang2021graphless}, SimRec \cite{xia2023graphless}) have been proposed. LightGNN \cite{lightgnn} introduces a structured pruning framework with learnable importance weights and hierarchical distillation, achieving extreme compression without sacrificing accuracy. LightGNN is extended to handle multi-modal edges and incorporate review semantics into the pruning decision.
+
+\subsection{Review-aware Recommendation}
+Several models incorporate review text to enhance recommendations. RGCL \cite{shuai2022review} uses contrastive learning on review-augmented graphs, while MAGCL \cite{wang2023multi} extracts high-order relations from reviews. ReviewGNN \cite{kanezashi2025llm} explicitly adds review edges and aligns embeddings with review text via an MSE loss. Our work combines these ideas with LightGNN’s pruning, achieving both semantic richness and efficiency.
+
+\section{Preliminaries}
+
+Let $\mathcal{U}$ and $\mathcal{I}$ denote the sets of users and items, with $|\mathcal{U}| = N$ and $|\mathcal{I}| = M$. The user–item interaction matrix is $\mathbf{A} \in \{0,1\}^{N \times M}$, where $a_{ui}=1$ if user $u$ interacted with item $i$ (e.g., purchased, rated). The interaction graph $\mathcal{G}_p = (\mathcal{U}, \mathcal{I}, \mathcal{E}_p)$ contains purchase edges $\mathcal{E}_p$.
+
+Additionally, we have the review data: for a subset of interactions, users wrote textual reviews. Let $\mathcal{E}_r \subseteq \mathcal{U} \times \mathcal{I}$ denote the set of review edges, and for each $(u,i) \in \mathcal{E}_r$, we have a review text $t_{ui}$.
+
+LightGCN \cite{lightgcn} defines the embedding propagation as:
+
+\[
+\mathbf{e}_u^{(l+1)} = \sum_{i \in \mathcal{N}_p(u)} \frac{1}{\sqrt{|\mathcal{N}_p(u)| |\mathcal{N}_p(i)|}} \mathbf{e}_i^{(l)},\]
+\text{and similarly for the items} 
+\[
+\mathbf{e}_i^{(l+1)} = \sum_{u \in \mathcal{N}_p(i)} \frac{1}{\sqrt{|\mathcal{N}_p(i)| |\mathcal{N}_p(u)|}} \mathbf{e}_u^{(l)},
+\]
+
+where $\mathcal{N}_p(\cdot)$ denotes neighbors via purchase edges. The final embeddings are the average of all layers, and prediction is $\hat{y}_{ui} = \mathbf{e}_u^\top \mathbf{e}_i$.
+
+\section{Methodology}
+
+Figure~\ref{fig:overview} illustrates the overall architecture of LightReviewGNN. It consists of three main stages: (1) LLM-based semantic initialization of item embeddings, (2) construction of a dual-edge graph with review edges, and (3) iterative training and pruning using a multi-objective loss and knowledge distillation.
+
+\begin{figure}[t]
+\centering
+\fbox{\begin{minipage}{0.9\columnwidth}
+\centering
+\textbf{[Architecture Diagram Placeholder]}
+\caption{Overall framework of LightReviewGNN. Item embeddings are initialized via an LLM and projection layer. The graph contains purchase edges and review edges with attached review embeddings. The GNN propagates information, and learnable importance weights guide iterative pruning. Knowledge distillation from a teacher (unpruned) to student (pruned) preserves performance.}
+\label{fig:overview}
+\end{minipage}}
+\end{figure}
+
+\subsection{LLM-based Semantic Initialization}
+
+For each item $i$, there is a textual description $d_i$ (e.g., product title, category, attributes, metadata). We feed $d_i$ into a pre-trained LLM (e.g., BERT) and obtain the mean-pooled last hidden state $\mathbf{s}_i \in \mathbb{R}^{d_{\text{LLM}}}$. Because the GNN operates in a lower-dimensional space $d \ll d_{\text{LLM}}$, we use a trainable projection layer:
+
+\[
+\mathbf{e}_i^{(0)} = \tanh\left( \mathbf{W}_{\text{proj}} \mathbf{s}_i + \mathbf{b}_{\text{proj}} \right) \in \mathbb{R}^d.
+\]
+
+This projected vector becomes the initial embedding of item $i$. For items without any textual description, we fall back to a standard random trainable embedding. Users are then initialized with randomly chosen embeddings as $\mathbf{e}_u^{(0)}$.
+
+\subsection{Review-Augmented Graph Construction}
+
+Each review $(u,i)$ with text $t_{ui}$, is encoded using the same LLM to obtain a review embedding $\mathbf{r}_{ui} \in \mathbb{R}^{d_{\text{LLM}}}$, which is then projected using the same projection layer to $\tilde{\mathbf{r}}_{ui} = \tanh(\mathbf{W}_{\text{proj}} \mathbf{r}_{ui} + \mathbf{b}_{\text{proj}}) \in \mathbb{R}^d$. Then we initialize two weight matrices $\mathbf{W}_{p}$ and $\mathbf{W}_{r}$. These weights are tuned to reflect the importance of edges, where larger $|{w}_{u,i}|$ represents edge $(u,i)$ having more significance. This allows us to prune based on $|{w}_{u,i}|$ parameters.
+
+Thus the graph contains two edge sets:
+\begin{itemize}
+    \item Purchase edges $\mathcal{E}_p$: each edge has a learnable importance weight $w_{ui}^p$ (initialized to 1).
+    \item Review edges $\mathcal{E}_r$: each edge has a learnable importance weight $w_{ui}^r$ and an associated review embedding $\tilde{\mathbf{r}}_{ui}$.
+\end{itemize}
+
+\subsection{Prunable GNN with Dual Edges}
+
+We adopt LightGNN’s message passing formulation but extend it to incorporate review information. At layer $l$, the user embedding is updated as:
+
+\[
+\mathbf{e}_u^{(l+1)} = \sum_{(u,i) \in \mathcal{E}_p} w_{ui}^p \cdot \frac{1}{\sqrt{d_u d_i}} \mathbf{e}_i^{(l)} \;+\; \sum_{(u,i) \in \mathcal{E}_r} w_{ui}^r \cdot \frac{1}{\sqrt{d_u d_i}} \left( \mathbf{e}_i^{(l)} + \alpha\tilde{\mathbf{r}}_{ui} \right),
+\]
+
+where $d_u = |\mathcal{N}_p(u) \cup \mathcal{N}_r(u)|$ is the total degree (both edge types) for symmetric normalization. Similarly, item embeddings are updated from user side:
+
+\[
+\mathbf{e}_i^{(l+1)} = \sum_{(u,i) \in \mathcal{E}_p} w_{ui}^p \cdot \frac{1}{\sqrt{d_u d_i}} \mathbf{e}_u^{(l)} \;+\; \sum_{(u,i) \in \mathcal{E}_r} w_{ui}^r \cdot \frac{1}{\sqrt{d_u d_i}} \left( \mathbf{e}_u^{(l)} + \alpha\tilde{\mathbf{r}}_{ui} \right).
+\]
+
+After $L$ layers, the final embeddings are aggregated as $\mathbf{e}_u = \sum_{l=0}^L \mathbf{e}_u^{(l)}$, $\mathbf{e}_i = \sum_{l=0}^L \mathbf{e}_i^{(l)}$, and the prediction score is $\hat{y}_{ui} = \mathbf{e}_u^\top \mathbf{e}_i$.
+
+\subsection{Learnable Pruning and Knowledge Distillation}
+
+Following LightGNN \cite{lightgnn}, we treat the importance weights $w_{ui}^p$, $w_{ui}^r$ as learnable parameters. The magnitude of a weight indicates the importance of the corresponding edge, as elaborated above. After each training epoch, we prune a fraction $\rho$ of edges with the smallest $|w|$ (across both types). Additionally, we prune embedding entries (dimensions) with smallest absolute values at a rate $\rho'$.
+
+To preserve performance under aggressive pruning, we employ hierarchical knowledge distillation. First, we train a teacher model (without any pruning - $\rho' = 0$) using the full graph and full embeddings. Then, we create an intermediate augmented teacher that includes high-order connections (as in LightGNN) to enrich the edge set. Finally, we distill knowledge from the teacher (and augmented teacher) to the student (pruned model) in two ways:
+
+\begin{itemize}
+    \item \textbf{Prediction-level KD}: Align the student’s prediction scores with the teacher’s using a cross-entropy style loss.
+    \item \textbf{Embedding-level KD}: Use contrastive learning to pull student embeddings closer to teacher embeddings for corresponding users/items.
+\end{itemize}
+
+
+\subsection{Multi-Objective Loss}
+
+The overall training loss combines several terms:
+
+\[
+\mathcal{L} = \mathcal{L}_{\text{BPR}} + \lambda_1 \mathcal{L}_{\text{KD-pred}} + \lambda_2 \mathcal{L}_{\text{KD-emb}} + \lambda_3 \mathcal{L}_{\text{align}} + \lambda_4 \mathcal{L}_{\text{uniform}}.
+\]
+
+\begin{itemize}
+    \item $\mathcal{L}_{\text{BPR}}$ is the standard Bayesian Personalized Ranking loss \cite{rendle2009bpr}, applied to positive and negative sampled pairs.
+    \[\mathcal{L}_{\text{BPR}} = \sum_{u,i,j}{-log\sigma(\hat{y}_{u,i}-\hat{y}_{u,j})}\]
+    \item $\mathcal{L}_{\text{KD-pred}}$ and $\mathcal{L}_{\text{KD-emb}}$ are the knowledge distillation losses.
+      \[
+      \mathcal{L}_{\text{KD-pred}} = \sum_{(u,i,j)} -
+    \]
+    
+      \[
+      \left[ \sigma(\epsilon_{u,i,j}^t/\tau) \log \sigma(\epsilon_{u,i,j}^s/\tau) + (1-\sigma(\epsilon_{u,i,j}^t/\tau)) \log (1-\sigma(\epsilon_{u,i,j}^s/\tau)) \right]
+      \]
+
+      where \(\epsilon_{u,i,j} = \hat{y}_{u,i} - \hat{y}_{u,j}\) and \(\tau\) is a temperature
+    \item $\mathcal{L}_{\text{align}}$ is a review alignment loss that minimizes the MSE between the final item embedding and the projected review embedding for review edges:
+    \[
+    \mathcal{L}_{\text{align}} = \sum_{(u,i) \in \mathcal{E}_r} \| \mathbf{e}_i - \tilde{\mathbf{r}}_{ui} \|^2.
+    \]
+    This pulls the item representation and review embeddings closer, while also preventing the review signal from being washed out during propagation.
+    \item $\mathcal{L}_{\text{uniform}}$ is the uniformity constraint from LightGNN \cite{lightgnn} that encourages embeddings to be uniformly distributed on the hypersphere, mitigating over-smoothing.
+    \[
+    \mathcal{L}_{\text{uniform}} = \mathcal{L}_{\text{uniform}}^{(u)} + \mathcal{L}_{\text{uniform}}^{(i)}
+    \]
+    where
+    \[
+    \mathcal{L}_{\text{uniform}}^{(u)} = \sum_{u \in \mathcal{U}} -\log \frac{\sum_{u' \in S_u} \exp(\mathbf{e}_u^\top \mathbf{e}_{u'}/\tau)}{\sum_{u' \in \mathcal{U}} \exp(\mathbf{e}_u^\top \mathbf{e}_{u'}/\tau)}
+    \]
+    and
+    \[
+    \mathcal{L}_{\text{uniform}}^{(i)} =  \sum_{i \in \mathcal{I}} -\log \frac{\sum_{i' \in S_i} \exp(\mathbf{e}_i^\top \mathbf{e}_{i'}/\tau)}{\sum_{i' \in \mathcal{I}} \exp(\mathbf{e}_i^\top \mathbf{e}_{u'}/\tau)}
+    \]
+    where \(S_u\) are users with similar pruning masks (as in LightGNN).
+\end{itemize}
+
+The hyperparameters $\lambda_1$–$\lambda_4$ balance the contributions.
+
+\section{Experiments}
+
+Experiments will be conducted to answer the following research questions:
+
+\begin{itemize}
+    \item \textbf{RQ1}: How does LightReviewGNN compare with state-of-the-art baselines in terms of recommendation accuracy?
+    \item \textbf{RQ2}: What is the impact of each component (LLM initialization, review edges, pruning) on performance?
+    \item \textbf{RQ3}: How efficient is the pruned model, and how does pruning affect accuracy?
+    \item \textbf{RQ4}: Does the model effectively handle cold-start items?
+\end{itemize}
+
+\subsection{Datasets}
+
+Evaluation will be done on three public datasets that include both user–item interactions and review texts:
+
+\begin{itemize}
+    \item \textbf{Amazon Review} (2018 version) – we select four categories: \textit{Clothing}, \textit{Electronics}, \textit{Books}, and \textit{Home}. Following standard preprocessing, we keep users and items with at least 5 interactions.
+    \item \textbf{Yelp} – the latest Yelp Open Dataset, restricted to businesses with at least 10 reviews and users with at least 5 reviews.
+    \item \textbf{MovieLens-1M} – augmented with movie plot summaries from IMDb to serve as item descriptions.
+\end{itemize}
+
+\subsection{Baselines}
+
+LightReviewGNN will be compared against the following methods:
+
+\begin{itemize}
+    \item \textbf{MF-BPR} \cite{rendle2009bpr}: Matrix factorization with BPR loss.
+    \item \textbf{LightGCN} \cite{lightgcn}: Simplified GCN without nonlinearities.
+    \item \textbf{SGL} \cite{wu2021self}: LightGCN augmented with self-supervised contrastive learning.
+    \item \textbf{SimGCL} \cite{yu2022graph}: Graph contrastive learning with simple augmentations.
+    \item \textbf{LightGNN} \cite{lightgnn}: Pruned GNN with knowledge distillation (without review or LLM).
+    \item \textbf{ReviewGNN} \cite{kanezashi2025llm}: GNN with review edges and MSE alignment (without pruning).
+\end{itemize}
+\section{Conclusion}
+
+LightReviewGNN is a novel framework that combines LLM-based semantic initialization, review-augmented graph edges, and learnable pruning to possibly reach state-of-the-art recommendation accuracy. After testing the hope is that LightReviewGNN both exceeds the current state-of-the-art models and distills without losing much accuracy. Should this follow through, this new system may enable more efficient deployment in real-time systems.
+
+\bibliographystyle{ACM-Reference-Format}
+
+\begin{thebibliography}{99}
+\bibitem{lightgcn} Xiangnan He, Kuan Deng, Xiang Wang, Yan Li, Yongdong Zhang, and Meng Wang. LightGCN: Simplifying and powering graph convolution network for recommendation. In \textit{SIGIR}, 2020.
+\bibitem{wang2019neural} Xiang Wang, Xiangnan He, Meng Wang, Fuli Feng, and Tat-Seng Chua. Neural graph collaborative filtering. In \textit{SIGIR}, 2019. https://arxiv.org/pdf/1905.08108
+\bibitem{lightgnn} Guoxuan Chen, Lianghao Xia, and Chao Huang. LightGNN: Simple graph neural network for recommendation. In \textit{WSDM}, 2025. https://arxiv.org/pdf/2501.03228v1
+\bibitem{kanezashi2025llm} Hiroki Kanezashi, Toyotaro Suzumura, Cade Reid, Md Mostafizur Rahman, and Yu Hirate. LLM-augmented graph neural recommenders: Integrating user reviews. In \textit{WWW}, 2025.
+\bibitem{bpe2025} BPE token-level initialization (placeholder). In \textit{arXiv}, 2025.
+\bibitem{wu2021self} Jiancan Wu, Xiang Wang, Fuli Feng, Xiangnan He, Liang Chen, Jianxun Lian, and Xing Xie. Self-supervised graph learning for recommendation. In \textit{SIGIR}, 2021.
+\bibitem{yu2022graph} Junliang Yu, Hongzhi Yin, Xin Xia, Tong Chen, Lizhen Cui, and Quoc Viet Hung Nguyen. Are graph augmentations necessary? Simple graph contrastive learning for recommendation. In \textit{SIGIR}, 2022.
+\bibitem{rendle2009bpr} Steffen Rendle, Christoph Freudenthaler, Zeno Gantner, and Lars Schmidt-Thieme. BPR: Bayesian personalized ranking from implicit feedback. In \textit{UAI}, 2009.
+\bibitem{berg2017graph} Rianne van den Berg, Thomas N. Kipf, and Max Welling. Graph convolutional matrix completion. \textit{arXiv preprint arXiv:1706.02263}, 2017.
+\bibitem{ying2018graph} Rex Ying, Ruining He, Kaifeng Chen, Pong Eksombatchai, William L. Hamilton, and Jure Leskovec. Graph convolutional neural networks for web-scale recommender systems. In \textit{KDD}, 2018.
+\bibitem{zhang2021graphless} Shichang Zhang, Yozen Liu, Yizhou Sun, and Neil Shah. Graph-less neural networks: Teaching old MLPs new tricks via distillation. In \textit{ICLR}, 2021.
+\bibitem{xia2023graphless} Lianghao Xia, Chao Huang, Jiao Shi, and Yong Xu. Graph-less collaborative filtering. In \textit{WWW}, 2023.
+\bibitem{shuai2022review} Jie Shuai, Kun Zhang, Le Wu, Peijie Sun, Richang Hong, Meng Wang, and Yong Li. A review-aware graph contrastive learning framework for recommendation. In \textit{SIGIR}, 2022.
+\bibitem{wang2023multi} Ke Wang, Yanmin Zhu, Tianzi Zang, Chunyang Wang, Kuan Liu, and Peibo Ma. Multi-aspect graph contrastive learning for review-enhanced recommendation. \textit{ACM TOIS}, 2023.
+\bibitem{distillLLM}https://arxiv.org/pdf/2405.00338
+\bibitem{GGNReview1}Exploring the Impact of Large Language Models on Recommender Systems: An Extensive Review. https://arxiv.org/pdf/2402.18590
+\bibitem{GGNReview2}How Can Recommender Systems Benefit from Large Language Models: A Survey. https://arxiv.org/pdf/2306.05817
+\end{thebibliography}
+
+\end{document}
+```

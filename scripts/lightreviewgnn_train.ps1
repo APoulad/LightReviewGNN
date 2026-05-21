@@ -144,8 +144,20 @@ $studentBestGlob = "${studentModelPath}_best_global_\*.mod"
 if ($DownloadOnly) {
     $localOut = Join-Path $repoRoot "runs\$RunName"
     New-Item -ItemType Directory -Force -Path $localOut | Out-Null
-    scp -P $Port -r "${HostName}:${remoteOutput}/*" "$localOut/"
-    Write-Host "Downloaded results to $localOut"
+    $remoteTarball = "$remoteOutput/../_lrg_dl_${RunName}.tar"
+    Write-Host "Packing remote files (excluding .mod)..."
+    Invoke-Remote "cd '$remoteOutput' && tar -cf '$remoteTarball' --exclude='*.mod' ."
+    try {
+        $localTarball = Join-Path $env:TEMP "_lrg_dl_${RunName}.tar"
+        Write-Host "Downloading tarball..."
+        scp -P $Port "${HostName}:${remoteTarball}" "$localTarball"
+        Write-Host "Extracting..."
+        tar -xf "$localTarball" -C "$localOut"
+        Remove-Item -Force "$localTarball"
+    } finally {
+        Invoke-Remote "rm -f '$remoteTarball'"
+    }
+    Write-Host "Downloaded results (excluding .mod files) to $localOut"
     exit 0
 }
 

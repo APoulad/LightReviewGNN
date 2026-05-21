@@ -1,0 +1,12 @@
+{
+  "input_path": "/workspace/reviewgnn/data/amazon2013/Tools_&_Home_Improvement.txt.gz",
+  "embedding_cache": "/workspace/reviewgnn/runs/amazon2013_Tools_Home_Improvement_minilm_l12_edges/review_embeddings_minilm_l12.npy",
+  "model_name": "sentence-transformers/all-MiniLM-L12-v2",
+  "min_interactions": 5,
+  "split": "per-user chronological train/val/test",
+  "train_reviews": 20335,
+  "val_reviews": 3540,
+  "test_reviews": 3540,
+  "edge_dim": 384,
+  "embedding_alignment": "Rows align exactly with dataset.npz train_user_ids/train_item_ids."
+}

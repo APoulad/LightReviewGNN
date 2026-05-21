@@ -1,19 +1,102 @@
 # LightReviewGNN
 
-LightReviewGNN distills a deep teacher LightGCN into a compact, pruned student model for recommendation, using **semantic review-edge features** to guide message passing, knowledge distillation, and pruning. On `amazon2018_movies` (297k users, 60k items, 2.6M interactions), a 2-layer pruned student achieves ~41% recall@20 — matching the 6-layer teacher within ~3 points at a fraction of the inference cost.
+LightReviewGNN distills a deep teacher LightGCN into a compact, pruned student model for recommendation, using **semantic review-edge features** to guide message passing, knowledge distillation, and pruning. On `amazon2013_Tools_Home_Improvement` (2,473 users, 1,758 items, 20k interactions), the hierarchical distillation pipeline improves Recall@20 from 0.4128 (teacher) → 0.4292 (intermediate) → 0.4314 (unpruned student), and the pruned student retains 0.3911 after removing 52% of edges and 68% of embedding dimensions.
+
+A dataset is included at `datasets/amazon2013_Tools_Home_Improvement_minilm_l12_edges/` so the project runs out of the box.
 
 ## Table of Contents
 
+- [Quick Start (Local)](#quick-start-local)
 - [How It Works](#how-it-works)
 - [Project Structure](#project-structure)
-- [Setup](#setup)
-- [Dataset Preparation](#dataset-preparation)
-- [Running the Pipeline](#running-the-pipeline)
+- [Local Deployment](#local-deployment)
+- [Remote Deployment](#remote-deployment)
 - [Evaluating Existing Checkpoints](#evaluating-existing-checkpoints)
 - [Analyzing Results](#analyzing-results)
 - [Output Files](#output-files)
 - [Command Reference](#command-reference)
 - [Troubleshooting](#troubleshooting)
+
+---
+
+## Quick Start (Local)
+
+The included dataset lets you train and evaluate immediately locally.
+
+**Prerequisite:**  `scipy`, `torch-sparse`, and `torch-scatter`. Install once:
+
+```bash
+pip install scipy torch-sparse torch-scatter matplotlib
+
+# Or directly install correct versions if that doesn't work:
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+pip install torch-scatter torch-sparse -f https://data.pyg.org/whl/torch-2.6.0+cu124.html
+
+```
+
+**Smoke test (2 epochs, ~60 sec):**
+
+```bash
+python pretrainTeacher.py \
+    --data_dir datasets/amazon2013_Tools_Home_Improvement_minilm_l12_edges \
+    --gpu 0 --epoch_tea 2 --tstEpoch 1 --batch 32768 --tstBat 128 \
+    --latdim 32 --gnn_layer 2 --adj_aug False
+```
+
+**Full 3-stage pipeline (all commands run from `LightReviewGnn/`):**
+
+```bash
+# Stage 1: Teacher (400 epochs)
+python pretrainTeacher.py \
+    --data_dir datasets/amazon2013_Tools_Home_Improvement_minilm_l12_edges \
+    --gpu 0 --epoch_tea 400 --tstEpoch 5 --batch 8192 --tstBat 128 \
+    --latdim 64 --gnn_layer 6 --lr 0.0004 --reg 1e-9 --seed 12 \
+    --adj_aug False \
+    --model_save_path outModels/teacher/tea_ckpts \
+    --his_save_path outModels/teacher/tea_his
+
+# Stage 2: Intermediate KD (180 epochs)
+python Main.py \
+    --data_dir datasets/amazon2013_Tools_Home_Improvement_minilm_l12_edges \
+    --gpu 0 --tstEpoch 5 --batch 8192 --tstBat 128 --seed 12 \
+    --latdim 64 --gnn_layer 4 --lr 0.001 --reg 1e-5 --ereg 1e-8 \
+    --adj_aug True --adj_aug_layer 1 --adj_aug_sample True --adj_aug_sample_ratio 0.9 \
+    --mask_epoch 180 --fix_epoch 1 \
+    --train_middle_model True --distill_from_middle_model False --distill_from_teacher_model True \
+    --teacher_model outModels/teacher/tea_ckpts.mod \
+    --model_save_path outModels/intermediate/mid_tea_ckpts \
+    --his_save_path outModels/intermediate/mid_tea_his \
+    --PRUNING_START 1 --PRUNING_END 1
+
+# Stage 3: Student + Pruning (180+80 epochs)
+python Main.py \
+    --data_dir datasets/amazon2013_Tools_Home_Improvement_minilm_l12_edges \
+    --gpu 0 --tstEpoch 5 --batch 8192 --tstBat 128 --seed 12 \
+    --latdim 64 --gnn_layer 2 --lr 0.001 --reg 1e-6 --ereg 1e-8 \
+    --adj_aug True --adj_aug_layer 1 --adj_aug_sample True --adj_aug_sample_ratio 0.9 \
+    --mask_epoch 180 --fix_epoch 80 \
+    --train_middle_model False --distill_from_middle_model True --distill_from_teacher_model False \
+    --middle_teacher_model outModels/intermediate/mid_tea_ckpts_best_global_100_100.mod \
+    --model_save_path outModels/student/fnl_student_ckpts \
+    --his_save_path outModels/student/fnl_student_his \
+    --PRUNING_START 1 --PRUNING_END 8 \
+    --pruning_percent_adj 0.10 --pruning_percent_emb 0.15 \
+    --use_adj_mask_aug True --use_SM_edgeW2aug True \
+    --adj_mask_aug1 0.05 --adj_mask_aug2 0.0001
+
+# Evaluate
+python evaluate.py \
+    --data_dir datasets/amazon2013_Tools_Home_Improvement_minilm_l12_edges \
+    --checkpoint "outModels/student/fnl_student_ckpts_best_global_*.mod" \
+    --model_type student --gpu 0 --latdim 64 --gnn_layer 2 \
+    --topk 10 20 --batch 8192 --tst_bat 128 --seed 12 \
+    --output_json outModels/student/eval_metrics.json
+
+# Analyze
+python analyze_results.py outModels
+```
+
+**CPU-only:** Remove `--gpu 0`, reduce `--epoch_tea` to 100, use `--adj_aug False`.
 
 ---
 
@@ -56,7 +139,7 @@ A deep LightGCN is trained with BPR loss on purchase interactions. The teacher u
 
 #### Stage 2 — Intermediate Knowledge Distillation (Main.py)
 
-A smaller LightGCN (2 fewer GCN layers) is trained to mimic the teacher through a multi-component loss:
+A smaller LightGCN (4 layers) is trained to mimic the teacher through a multi-component loss:
 
 | Loss Component | Purpose |
 |---|---|
@@ -70,7 +153,7 @@ The intermediate model serves as a smoother distillation target for the student.
 
 #### Stage 3 — Student + Iterative Magnitude Pruning (Main.py)
 
-An even smaller LightGCN (2 GCN layers) is trained with distillation from the intermediate model. **8 pruning runs** alternate between training edge weights and pruning:
+A 2-layer LightGCN is trained with distillation from the intermediate model. **8 pruning runs** alternate between training and pruning:
 
 ```
 For each pruning run (0 through 7):
@@ -83,7 +166,7 @@ For each pruning run (0 through 7):
 After 8 pruning runs:
 - **Edge sparsity**: ~48% of original edges retained (52% pruned)
 - **Embedding sparsity**: ~32% of embedding dimensions retained (68% pruned)
-- **Recall@20**: ~41.5% (within 3 points of the 6-layer teacher)
+- **Recall@20**: ~0.39 (within 0.02 of the unpruned student)
 
 The pruning uses **subspace contrastive uniformity** as a regularizer — a contrastive loss that encourages pruned masks to maintain uniform coverage of the embedding space, preventing the model from collapsing into a narrow subspace.
 
@@ -101,208 +184,132 @@ Both KD steps use embedding-level (InfoNCE) and prediction-level (KL divergence)
 
 ```
 LightReviewGnn/
-├── pretrainTeacher.py    Stage 1: Teacher pretraining
-├── Main.py               Stage 2 & 3: Intermediate + Student training
-├── Model.py              GNN models (LightGCN, LightGCN_sp, review edges)
-├── DataHandler.py        Data loading, graph construction
-├── Params.py             Command-line argument definitions
-├── pruning_gcn.py        Iterative magnitude pruning logic
-├── evaluate.py           Standalone evaluation on trained checkpoints
-├── analyze_results.py    Result visualization (plots + summary tables)
-├── train_pipeline.py     Local 3-stage orchestrator
-├── Utils/                Utility functions (InfoNCE, BPR, regularization)
+├── pretrainTeacher.py       Stage 1: Teacher pretraining
+├── Main.py                  Stage 2 & 3: Intermediate + Student
+├── Model.py                 GNN models (LightGCN, LightGCN_sp, review edges)
+├── DataHandler.py           Data loading, graph construction
+├── Params.py                Command-line argument definitions
+├── pruning_gcn.py           Iterative magnitude pruning logic
+├── evaluate.py              Standalone evaluation on trained checkpoints
+├── analyze_results.py       Result visualization (plots + summary tables)
+├── train_pipeline.py        Local 3-stage orchestrator
+├── Utils/                   Utility functions (InfoNCE, BPR, regularization)
+├── datasets/                Included NPZ dataset (Amazon 2013 Tools)
 ├── scripts/
-│   └── lightreviewgnn_train.ps1    Remote pipeline deployment (SSH + tmux)
-├── Datasets/             Legacy pickle-format datasets
-├── inModels/             Pre-trained demo checkpoints
-└── env/                  (optional) Python virtual environment
+│   └── lightreviewgnn_train.ps1   Remote deployment (SSH + tmux)
+├── Datasets/                Legacy pickle-format datasets
+└── outModels/               (created) Output models, logs, and analysis
 ```
 
 ---
 
-## Setup
+## Local Deployment
 
-### Local
+### Setup
+
+Use the Python environment from the sibling `LightGNN` project, or create a new one:
 
 ```bash
-pip install torch numpy scipy torch-sparse torch-scatter matplotlib
+# Option A: Use LightGNN dev environment (if sibling project exists)
+../LightGNN/env/Scripts/python.exe --version   # should be Python 3.12+
+../LightGNN/env/Scripts/pip.exe install scipy torch-sparse torch-scatter matplotlib
+
+# Option B: Create a fresh environment
+python -m venv env
+env/Scripts/pip.exe install torch --index-url https://download.pytorch.org/whl/cu124
+env/Scripts/pip.exe install torch-scatter torch-sparse -f https://data.pyg.org/whl/torch-2.6.0+cu124.html
+env/Scripts/pip.exe install scipy numpy matplotlib
 ```
 
-### Remote Server
+### Included Dataset
 
-The PowerShell script (`scripts/lightreviewgnn_train.ps1`) handles remote deployment via SSH. It:
-1. Uploads code files to the remote server
-2. Uploads the dataset
-3. Installs dependencies (`python3 -m pip install scipy torch-sparse torch-scatter`)
-4. Creates a tmux session running the pipeline
+The dataset `amazon2013_Tools_Home_Improvement_minilm_l12_edges` is bundled at `datasets/`:
 
-The remote must have:
-- Python 3.12+ with PyTorch (CUDA)
-- NVIDIA Driver >= 565.xx
-- CUDA runtime compatibility with CUDA 12.7 or newer
+| Field | Description |
+|---|---|
+| `num_users` / `num_items` | 2,473 users, 1,758 items |
+| `train_user_ids` / `train_item_ids` | 20,335 training interactions |
+| `test_user_ids` / `test_item_ids` | 3,540 test interactions |
+| `review_edge_features` | 384-dim MiniLM-L12 embeddings of review text |
+
+To use a different NPZ dataset, place it in `datasets/` and pass `--data_dir datasets/<name>`.
+
+### Training
+
+Run each stage sequentially from `LightReviewGnn/`. See [Quick Start](#quick-start-local) for copy-paste commands. Results go to `outModels/<stage>/`.
+
+### Evaluation
+
+```bash
+../LightGNN/env/Scripts/python.exe evaluate.py \
+    --data_dir datasets/amazon2013_Tools_Home_Improvement_minilm_l12_edges \
+    --checkpoint outModels/student/fnl_student_ckpts_best_global_*.mod \
+    --model_type student --gpu 0 --latdim 64 --gnn_layer 2 \
+    --topk 10 20 --batch 8192 --tst_bat 128 --seed 12 \
+    --output_json eval_out.json
+```
+
+Add `--verbose` to see mask statistics, embedding norms, and prediction diagnostics.
+
+Use `--model_type` teacher / intermediate to evaluate those stages.
+
+### Analysis
+
+```bash
+../LightGNN/env/Scripts/python.exe analyze_results.py outModels
+```
+
+Generates plots and a summary table in `outModels/analysis/`.
+
+---
+
+## Remote Deployment
+
+The PowerShell script `scripts/lightreviewgnn_train.ps1` deploys and runs the pipeline on a remote Linux server via SSH + tmux.
+
+### Prerequisites
+
+- Python 3.12+ with PyTorch (CUDA) on the remote
+- `scipy`, `torch-sparse`, `torch-scatter` installed
 - `tmux` for detached execution
 
----
+### Usage
 
-## Dataset Preparation
-
-Datasets are NPZ files containing:
-
-```python
-npz = np.load("dataset.npz")
-npz["num_users"]              # int
-npz["num_items"]              # int
-npz["train_user_ids"]         # int64 array
-npz["train_item_ids"]         # int64 array
-npz["test_user_ids"]          # int64 array
-npz["test_item_ids"]          # int64 array
-npz["review_edge_features"]   # float32 [N, feature_dim] — MiniLM embeddings
+```powershell
+.\scripts\lightreviewgnn_train.ps1 `
+    -HostName "root@<server_ip>" -Port 47892 `
+    -DatasetName "ama13_tools" -Seed 12 -GPU 0
 ```
 
-Convention for dataset directories:
-```
-Codex/runs/amazon2018_movies_minilm_l12_edges/
-Codex/runs/amazon2013_Tools_Home_Improvement_minilm_l12_edges/
-Codex/runs/amazon2013_Toys_Games_minilm_l12_edges/
-```
+### Key Flags
 
-The PowerShell script maps friendly names:
-
-| Alias | Dataset |
+| Flag | Purpose |
 |---|---|
-| `ama18_movies` | `amazon2018_movies_minilm_l12_edges` |
+| `-DatasetName` | Dataset alias: `ama13_tools`, `ama18_movies`, `ama13_toys` |
+| `-QuickSmoke` | Minimal run (2 epochs, 1 pruning run, 32-dim) to verify setup |
+| `-SkipTeacher / -SkipIntermediate / -SkipStudent` | Skip stages |
+| `-TeacherCheckpoint / -IntermediateCheckpoint` | Use existing checkpoint |
+| `-DownloadOnly` | Download results without training |
+| `-OnlyEval` | Skip training, run evaluation only on existing checkpoints |
+| `-SkipUploadCode` | Skip uploading code (if already deployed) |
+| `-SkipUploadData` | Skip uploading dataset (if already on remote) |
+| `-InstallDeps` | Install Python packages on remote |
+| `-NoReviewEdges` | Disable review-edge features |
+
+### Monitoring
+
+```bash
+ssh -p port root@<server_ip> "tail -f /workspace/lightreviewgnn/runs/<RunName>/pipeline.log"
+ssh -p port root@<server_ip> "tmux attach -t <RunName>"
+```
+
+### Dataset Aliases
+
+| Alias | Remote Path |
+|---|---|
 | `ama13_tools` | `amazon2013_Tools_Home_Improvement_minilm_l12_edges` |
+| `ama18_movies` | `amazon2018_movies_minilm_l12_edges` |
 | `ama13_toys` | `amazon2013_Toys_Games_minilm_l12_edges` |
-
----
-
-## Running the Pipeline
-
-### Full Training (Remote)
-
-```powershell
-.\scripts\lightreviewgnn_train.ps1 `
-    -HostName "root@<server_ip>" `
-    -Port 47892 `
-    -DatasetName "ama18_movies" `
-    -Seed 12 `
-    -GPU 0
-```
-
-### Custom Parameters
-
-```powershell
-.\scripts\lightreviewgnn_train.ps1 `
-    -DatasetName "ama18_movies" `
-    -TeacherEpochs 400 -TeacerGnnLayer 6 -TeacerLatDim 64 `
-    -MidEpochs 180 -MidGnnLayer 4 `
-    -StudentMaskEpochs 180 -StudentFixEpochs 80 -StudentGnnLayer 2 -StudentLatDim 64 `
-    -BatchSize 8192 -TstBat 128 `
-    -PruningPercentAdj 0.10 -PruningPercentEmb 0.15 `
-    -PruningStart 1 -PruningEnd 8
-```
-
-### Skipping Stages
-
-```powershell
-# Skip teacher, use existing checkpoint
-.\scripts\lightreviewgnn_train.ps1 -SkipTeacher -TeacherCheckpoint "/path/to/tea_ckpts.mod"
-
-# Skip intermediate
-.\scripts\lightreviewgnn_train.ps1 -SkipIntermediate -IntermediateCheckpoint "/path/to/mid.mod"
-
-# Skip student (teacher + intermediate only)
-.\scripts\lightreviewgnn_train.ps1 -SkipStudent
-```
-
-### Quick Smoke Test
-
-Use `-QuickSmoke` to verify the pipeline works end-to-end with minimal epochs:
-```powershell
-.\scripts\lightreviewgnn_train.ps1 -DatasetName "ama18_movies" -QuickSmoke
-```
-This sets: 2 epochs per stage, 1 pruning run, 32-dim latents, 1-2 GNN layers, batch 32768.
-
----
-
-## Evaluating Existing Checkpoints
-
-### Evaluate-Only Mode
-
-Without retraining, run evaluation on all three stages' checkpoints:
-
-```powershell
-.\scripts\lightreviewgnn_train.ps1 `
-    -RunName "lrg_ama18_movies_s12_20250520_1200" `
-    -DatasetName "ama18_movies" `
-    -Seed 12 `
-    -OnlyEval
-```
-
-This uploads the current `evaluate.py` (with any fixes) and runs evaluation for teacher, intermediate, and student. Each stage's results go to `<stage>/eval_metrics.json` and `<stage>/evaluate.log`.
-
-Use `-SkipTeacher`, `-SkipIntermediate`, or `-SkipStudent` to evaluate specific stages only.
-
-### Direct Evaluation
-
-On the remote server:
-
-```bash
-# Student evaluation
-python3 -u evaluate.py \
-    --data_dir /path/to/dataset \
-    --checkpoint /path/to/fnl_student_ckpts_best_global_\*.mod \
-    --model_type student \
-    --gpu 0 --latdim 64 --gnn_layer 2 --topk 10 20 \
-    --batch 8192 --tst_bat 128 --seed 12 \
-    --output_json eval_metrics.json
-
-# Intermediate evaluation
-python3 -u evaluate.py \
-    --checkpoint /path/to/mid_tea_ckpts_best_global_100_100.mod \
-    --model_type intermediate --gnn_layer 4 ...
-
-# Teacher evaluation
-python3 -u evaluate.py \
-    --checkpoint /path/to/tea_ckpts.mod \
-    --model_type teacher --gnn_layer 6 ...
-```
-
-### Evaluating on Large Datasets
-
-For datasets with >2M interactions (e.g., amazon2018), `adj_closure` construction can OOM. Pass `--adj_aug False` for teacher and student evaluations (they don't need it). For intermediate evaluation, the augmented adjacency is required but uses weight-based sampling to stay within GPU memory.
-
----
-
-## Analyzing Results
-
-Run the analysis script on any run directory:
-
-```bash
-python analyze_results.py ../runs/lrg_ama18_movies_s12_20250520_1200
-```
-
-This produces (in `<rundir>/analysis/`):
-
-| Output | Description |
-|---|---|
-| `teacher_metrics.png` | Train loss + test metrics over epochs |
-| `intermediate_metrics.png` | Intermediate KD model metrics |
-| `student_metrics.png` | Student metrics with all .his variants overlaid |
-| `comparative_summary.png` | Bar chart comparing best metrics across stages |
-| `pruning_progression.png` | Recall vs sparsity across pruning runs |
-
-And prints a summary table:
-```
-==========================================================================================
-Stage           Best Type                         Recall@20    NDCG@20   PRN     Adj%     Emb%
-==========================================================================================
-teacher         (no best summary found)
-intermediate    Best for Global                      43.50%     23.96%     1   100.0%   100.0%
-student         Best for Global                      44.04%     25.46%     1   100.0%   100.0%
-student         2nd Best with Edge Weights           41.50%     22.17%     8    47.8%    32.1%
-eval.py         standalone evaluation                 3.61%      1.28%
-```
 
 ---
 
@@ -311,76 +318,58 @@ eval.py         standalone evaluation                 3.61%      1.28%
 ### Run Directory Structure
 
 ```
-runs/<RunName>/
-├── pipeline.log              Full pipeline output (all stages)
-├── commands.txt              Command manifest
-├── run_pipeline.sh           Generated bash pipeline script
-│
+runs/<RunName>/  (remote)  or  outModels/  (local)
 ├── teacher/
-│   ├── teacher.log           Teacher training log
-│   ├── tea_ckpts.mod         Teacher model checkpoint
-│   ├── tea_his.his           Teacher metrics history
-│   └── eval_metrics.json     (if evaluated)
-│
+│   ├── teacher.log       Training log
+│   ├── tea_ckpts.mod     Model checkpoint
+│   ├── tea_his.his       Metrics history (pickle)
+│   └── eval_metrics.json (if evaluated)
 ├── intermediate/
-│   ├── intermediate.log      Intermediate training log
+│   ├── intermediate.log
 │   ├── mid_tea_ckpts_best_global_100_100.mod
 │   ├── mid_tea_ckpts_best_w_edge_wei_100_100.mod
 │   ├── mid_tea_ckpts_2nd_best_w_edge_wei_100_100.mod
-│   ├── mid_tea_his_*.his     Metrics history files
-│   └── eval_metrics.json     (if evaluated)
-│
+│   └── mid_tea_his_*.his
 └── student/
-    ├── student.log           Student training log
-    ├── evaluate.log          Standalone evaluation log
-    ├── eval_metrics.json     Final evaluation metrics
-    ├── fnl_student_ckpts_best_global_*.mod      Best overall checkpoint
-    ├── fnl_student_ckpts_best_w_edge_wei_*.mod  Best during edge training
-    ├── fnl_student_ckpts_2nd_best_w_edge_wei_*.mod  Runner-up checkpoints
-    └── fnl_student_his_*.his  Metrics history files
+    ├── student.log
+    ├── evaluate.log
+    ├── eval_metrics.json
+    ├── fnl_student_ckpts_best_global_*.mod
+    ├── fnl_student_ckpts_best_w_edge_wei_*.mod
+    ├── fnl_student_ckpts_2nd_best_w_edge_wei_*.mod
+    └── fnl_student_his_*.his
 ```
 
 ### Checkpoint Naming
 
-| Postfix Pattern | Meaning |
+| Postfix | Meaning |
 |---|---|
-| `_best_global_X_Y` | Best overall result ever; X=adjacency%, Y=embedding% retained |
-| `_best_w_edge_wei_X_Y` | Best during train-mask phase (edges+embeddings trained) |
+| `_best_global_X_Y` | Best overall result; X=adjacency%, Y=embedding% retained |
+| `_best_w_edge_wei_X_Y` | Best during train-mask phase |
 | `_2nd_best_w_edge_wei_X_Y` | Runner-up during train-mask phase |
-| `_best_wo_edge_wei_X_Y` | Best during fix-mask phase (only embeddings trained) |
-| `_2nd_best_wo_edge_wei_X_Y` | Runner-up during fix-mask phase |
 
 ### `.his` Files
 
-Pickled Python dictionaries containing metrics over time:
-```python
-{
-    'TrainLoss': [...],  'TestLoss': [...],
-    'TrainpreLoss': [...], 'TestpreLoss': [...],
-    'TrainRecall': [...], 'TestRecall': [...],
-    'TrainNDCG': [...],   'TestNDCG': [...],
-    'TrainHit': [...],    'TestHit': [...],
-}
-```
+Pickled dict with per-epoch metrics: `TrainLoss`, `TestLoss`, `TrainRecall`, `TestRecall`, `TrainNDCG`, `TestNDCG`, `TrainHit`, `TestHit`.
 
 ### `.mod` Files
 
-PyTorch-saved model checkpoints containing the `Model` wrapper (teacher + student + middle_teacher). Load with `torch.load(path, weights_only=False)['model']`.
+PyTorch checkpoints. Load with `torch.load(path, weights_only=False)['model']`. The saved object is a `Model` wrapper containing `.teacher`, `.student`, `.middle_teacher` sub-models.
 
 ---
 
 ## Command Reference
 
-### pretrainTeacher.py
+### `pretrainTeacher.py`
 
 | Argument | Default | Description |
 |---|---|---|
-| `--data_dir` | (required) | Path to NPZ dataset directory |
+| `--data_dir` | (required) | NPZ dataset directory |
 | `--epoch_tea` | 600 | Training epochs |
 | `--lr` | 0.0004 | Learning rate |
 | `--reg` | 1e-9 | L2 regularization |
 | `--latdim` | 64 | Embedding dimension |
-| `--gnn_layer` | 6 | Number of GCN layers |
+| `--gnn_layer` | 6 | GCN layers |
 | `--gpu` | 0 | GPU device |
 | `--batch` | 4096 | Batch size |
 | `--tstBat` | 64 | Test batch size |
@@ -388,53 +377,33 @@ PyTorch-saved model checkpoints containing the `Model` wrapper (teacher + studen
 | `--tstEpoch` | 1 | Test every N epochs |
 | `--adj_aug` | True | Build augmented adjacency (set False for large datasets) |
 
-### Main.py (Intermediate + Student)
+### `Main.py` (Intermediate + Student)
 
 | Argument | Default | Description |
 |---|---|---|
-| `--train_middle_model` | False | True = intermediate training, False = student training |
-| `--distill_from_middle_model` | True | Use intermediate model as KD target |
-| `--distill_from_teacher_model` | False | Use teacher as KD target |
-| `--teacher_model` | (path) | Teacher checkpoint path |
-| `--middle_teacher_model` | (path) | Intermediate checkpoint path |
-| `--mask_epoch` | 180 | Epochs for mask-training phase |
+| `--train_middle_model` | False | True = intermediate, False = student |
+| `--distill_from_middle_model` | True | Use intermediate as KD target |
+| `--teacher_model` | (path) | Teacher checkpoint |
+| `--middle_teacher_model` | (path) | Intermediate checkpoint |
+| `--mask_epoch` | 180 | Epochs for mask phase |
 | `--fix_epoch` | 80 | Epochs for fix-mask phase |
 | `--adj_aug` | True | Build augmented adjacency |
-| `--adj_aug_sample` | True | Sample edges by weight in aug |
-| `--adj_aug_sample_ratio` | 0.9 | Retention ratio for sampling |
+| `--adj_aug_sample` | True | Sample edges by weight |
+| `--adj_aug_sample_ratio` | 0.9 | Sampling retention ratio |
 | `--PRUNING_START` | 1 | First pruning run |
 | `--PRUNING_END` | 13 | Last pruning run |
-| `--pruning_percent_adj` | 0.10 | Fraction of edges pruned per run |
-| `--pruning_percent_emb` | 0.15 | Fraction of embedding dims pruned per run |
+| `--pruning_percent_adj` | 0.10 | Edges pruned per run |
+| `--pruning_percent_emb` | 0.15 | Embedding dims pruned per run |
 | `--use_review_edges` | True | Enable review-edge features |
-| `--review_alpha` | 0.1 | Scale factor for review messages |
-| `--use_emb_level_kd` | True | Embedding-level distillation |
-| `--use_pre_level_kd` | True | Prediction-level distillation |
-| `--use_subspcreg` | True | Subspace uniformity regularization |
-| `--use_contr_deno` | True | Contrastive denoising |
+| `--review_alpha` | 0.1 | Review message scaling |
 
-### evaluate.py
+### `evaluate.py`
 
 | Argument | Default | Description |
 |---|---|---|
-| `--checkpoint` | (required) | Path to .mod file (supports glob patterns) |
-| `--model_type` | student | teacher, student, or intermediate |
-| `--verbose` | False | Print debug diagnostics (masks, embeddings, preds) |
-
-### lightreviewgnn_train.ps1
-
-| Parameter | Default | Description |
-|---|---|---|
-| `-DatasetName` | ama18_movies | Dataset alias |
-| `-Seed` | 1234 | Random seed |
-| `-GPU` | 0 | GPU device |
-| `-OnlyEval` | False | Skip training, run evaluation only |
-| `-DownloadOnly` | False | Download results from remote |
-| `-QuickSmoke` | False | Minimal test run (2 epochs) |
-| `-SkipTeacher / -SkipIntermediate / -SkipStudent` | False | Skip stages |
-| `-SkipUploadCode` | False | Skip code upload |
-| `-SkipUploadData` | False | Skip dataset upload |
-| `-InstallDeps` | False | Install Python deps on remote |
+| `--checkpoint` | (required) | .mod file (supports `*.mod` glob) |
+| `--model_type` | student | teacher / student / intermediate |
+| `--verbose` | False | Print mask stats, embedding norms, prediction diagnostics |
 
 ---
 
@@ -442,41 +411,31 @@ PyTorch-saved model checkpoints containing the `Model` wrapper (teacher + studen
 
 ### CUDA Out of Memory during data loading
 
-**Symptom:** `torch.OutOfMemoryError` in `DataHandler.makeTorchAdj` during sparse matmul.
+**Symptom:** OOM in `DataHandler.makeTorchAdj` during sparse matmul.
 
-**Fix:** For teacher evaluation, pass `--adj_aug False`. For student evaluation, the augmented adjacency is not used (only `adj_stu` matters). For intermediate, ensure `--adj_aug_sample True` is set.
+**Fix:** Pass `--adj_aug False` for teacher and student (they don't need `adj_closure`). For intermediate, ensure `--adj_aug_sample True`.
 
 ### CUDA Out of Memory during forward pass
 
-**Symptom:** `torch.OutOfMemoryError` in `_review_messages` or `forward`.
+**Symptom:** OOM in `_review_messages` or `forward`.
 
-**Fix:** Ensure `Model.py` has the chunked `_review_messages` (processes 200k edges at a time) and the incremental-sum forward pass. For pretrainTeacher, ensure `--adj_aug False` is set. For very large datasets, try reducing `--gnn_layer` or using a GPU with more memory.
+**Fix:** Ensure `Model.py` has the chunked `_review_messages` (200k edges at a time) and `pretrainTeacher.py` has `with t.no_grad():` in testEpoch. For large datasets, reduce `--gnn_layer` or `--latdim`.
 
-### evaluate.py gives near-zero recall
+### evaluate.py gives low recall (mismatch vs training log)
 
-**Symptom:** Training reports 44% recall but evaluate.py reports 1-14%.
-
-**Causes:**
-1. **Checkpoint from partially-trained run** — verify the checkpoint has been trained for the full epoch count (180+80), not a quick test.
-2. **Wrong model type** — ensure `--model_type` matches the checkpoint (teacher/student/intermediate).
-3. **State dict mismatch** — check `evaluate.log` for "WARNING: X missing keys". If keys don't match, the model weights aren't loading.
-
-### Glob pattern not resolved
-
-**Symptom:** `evaluate.py: error: unrecognized arguments` with `*` in checkpoint path.
-
-**Fix:** The latest `evaluate.py` handles glob patterns and bash-expanded extra .mod arguments. Re-upload the fixed version.
-
-### Training is slow on large datasets
-
-**Symptom:** ~2 steps/second with batch=8192 on Amazon2018.
+**Symptom:** Training reports 0.43 recall but evaluate.py reports 0.14.
 
 **Causes:**
-1. Full forward pass every training step (GCN over all 357k nodes × 6 layers).
-2. Review feature projection repeated per GCN layer.
+1. Checkpoint from a partially-trained run (verify full epoch count was used)
+2. Wrong `--model_type` (must match checkpoint: teacher/student/intermediate)
+3. Checkpoint loaded is `best_global_100_100` (from early PRN) instead of the actual best (which may be at a later PRN with lower sparsity in the filename). Try evaluating all `best_global_*.mod` files to find the best one.
+
+### Training slow on large datasets
+
+**Symptom:** ~2 steps/second on datasets with >2M interactions.
 
 **Mitigations:**
-- The `Model.py` now pre-projects review features once per forward pass (saved 5/6 projections).
-- Review messages are processed in 200k-edge chunks for memory efficiency.
-- Ensure `--adj_aug False` for pretrainTeacher to skip unnecessary augmentation.
-- Consider reducing `--gnn_layer` or using mixed precision training.
+- Review features are projected once per forward pass and reused across GCN layers
+- Review messages processed in 200k-edge chunks for memory efficiency
+- Use `--adj_aug False` for teacher to skip unnecessary augmentation
+- Reduce `--gnn_layer` or `--batch` for faster iterations

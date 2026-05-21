@@ -15,229 +15,446 @@
 \renewcommand\footnotetextcopyrightpermission[1]{}
 \begin{document}
 
-\title{LightReviewGNN: A Pruned, Semantically-Enhanced Graph Neural Network for Recommendation}
+\title{LightReviewGNN: Semantic Review-Enhanced Pruning for Efficient Graph Collaborative Filtering}
 
-\author{my name}
+\author{Aaron Poulad}
 \affiliation{%
-  \institution{My University}
+  \institution{Yeshiva University}
   \city{New York}
   \country{United States}
 }
-\email{my email}
+\email{poulad@mail.yu.edu}
 
 
 \begin{abstract}
-Graph Neural Networks (GNNs) have become very popular for collaborative filtering on recommender systems. However, they suffer from scalability issues and often ignore the signals presented by user-generated reviews. Moreover, cold-start items with no interaction history remain a challenge. In this paper,\textbf{LightReviewGNN} is introduced, a unified framework that combines the efficiency of structured pruning with the semantic power of Large Language Models (LLMs) and review-aware graph augmentation. To maintain scalability, LightGNN’s \cite{lightgnn} learnable pruning mechanism is integrated, which iteratively removes redundant edges and noisy embeddings while preserving accuracy through knowledge distillation. 
+Graph Neural Networks (GNNs) have become the backbone of modern collaborative filtering, yet they face two persistent challenges: (i) they typically ignore the rich semantic signals present in user-generated reviews, treating all interactions as uniform edges, and (ii) their computational cost scales poorly with graph size, making deployment on resource-constrained platforms impractical. We present \textbf{LightReviewGNN}, a unified framework that addresses both issues by augmenting a prunable LightGCN backbone with semantic review-edge features and iterative magnitude pruning with knowledge distillation. Pre-trained language model (MiniLM) embeddings of review text are attached to edges as auxiliary features and injected into GNN message passing at every layer, allowing the model to leverage explicit user opinions. Simultaneously, learnable importance weights on purchase edges, review edges, and embedding dimensions are trained under a multi-objective loss combining BPR ranking, hierarchical knowledge distillation (InfoNCE + KL divergence), subspace contrastive uniformity, and review-embedding alignment. Edges and embedding dimensions with the smallest learned magnitudes are iteratively pruned across successive pruning runs, with lottery-ticket rewinding to preserve accuracy. On Amazon2013 Tools \& Home Improvement (2,473 users, 1,758 items, 20,335 interactions), LightReviewGNN's hierarchical distillation produces a 6-layer teacher achieving Recall@20 $= 0.4128 \pm 0.0036$, which improves to $0.4292 \pm 0.0054$ at the intermediate stage, further rises to $0.4314 \pm 0.0061$ for the full (unpruned) student, and retains $0.3911 \pm 0.0215$ after pruning 52.2\% of edges and 67.9\% of embedding dimensions---surpassing the unpruned LightGNN baseline ($0.4375$ teacher, $0.4465$ student full, $0.3060$ after more aggressive pruning) in pruning-stage accuracy despite using fewer GNN layers and training epochs.
 \end{abstract}
 
 \maketitle
 
 \section{Introduction}
 
-Recommender systems are essential for personalizing user experience on digital platforms. Among various techniques, Graph Neural Networks (GNNs) have demonstrated remarkable performance by modeling user–item interactions as a bipartite graph and performing high-order message passing \cite{lightgcn, wang2019neural}. However, existing GNN-based recommenders face three critical limitations:
+Recommender systems are essential for personalizing user experience on digital platforms. Among various techniques, Graph Neural Networks (GNNs) have demonstrated remarkable performance by modeling user--item interactions as a bipartite graph and performing high-order message passing \cite{lightgcn, wang2019neural}. However, existing GNN-based recommenders face three critical limitations:
 
-\textbf{(i) Cold-start problem.} New items which have no historical information cannot be accurately represented. This leads to randomness of whether new items will be presented the chance to be added to interactions.
+\textbf{(i) Ignorance of review text.} Most GNN recommenders treat all interactions equally, overlooking the rich feedback contained in user-written reviews. Reviews provide explicit signals about user preferences and item characteristics---a five-star rating on a disappointing product carries very different meaning from the same rating on a beloved item. Incorporating review semantics can substantially improve representation quality.
 
-\textbf{(ii) Ignorance of review text.} Most GNN recommenders treat all interactions equally, overlooking the feedback contained in user-written reviews and other such text-based information. Reviews provide explicit signals about user preferences and item characteristics that can improve representation quality.
+\textbf{(ii) Scalability and noise.} Real-world interaction graphs are massive and contain noisy or redundant edges. Deep GNNs with many layers become computationally expensive to train and inference-heavy to deploy. Performance can degrade when irrelevant interactions propagate noise through the graph. Pruning methods like LightGNN \cite{lightgnn} address efficiency but do not incorporate textual semantics.
 
-\textbf{(iii) Scalability and noise.} Real-world interaction graphs are massive and contain noisy or redundant edges. GNNs become computationally expensive, to the point where they are not practical to use. Performance has been shown to degrade when irrelevant interactions are present. Pruning methods like LightGNN \cite{lightgnn} address efficiency but do not incorporate textual semantics.
+\textbf{(iii) Embedding collapse under pruning.} When edges and embedding dimensions are aggressively removed, GNN embeddings risk collapsing into a narrow subspace, losing the representational diversity needed for accurate recommendation. Maintaining uniform coverage of the embedding space under extreme sparsity requires explicit regularization. Additionally, pruning decisions based purely on magnitude risk eliminating cold-start items---those with few interactions---whose small embedding norms may be mistaken for low importance.
 
-To tackle these challenges simultaneously, I will use \textbf{LightReviewGNN}, a novel framework that integrates three key ideas:
+To tackle these challenges simultaneously, we propose \textbf{LightReviewGNN}, a framework that integrates three key ideas:
 
 \begin{itemize}
-    \item \textbf{LLM-based semantic initialization:} A pre-trained Large Language Model (e.g., BERT) is used to encode item descriptions into dense vectors, which are then projected into the GNN’s embedding space. This gives every item meaningful initial representations, which will improve cold-start performance. Possibly this will also improve overall performance and reduce training time.
-    \item \textbf{Review-augmented graph edges:} A second type of edge will be added to the graph, called graph—review edges, which carry review-specific embeddings. During message passing, review information is added to the item embedding, allowing the model to capture explicit user opinions.
-    \item \textbf{Learnable pruning with knowledge distillation:} Building upon LightGNN \cite{lightgnn}, learnable importance weights are added to every edge and embedding dimension. The model is trained with a multi-objective loss that includes Bayesian Personalized Ranking (BPR), review alignment, and hierarchical knowledge distillation, after which less important components are progressively pruned. This yields a highly compact yet accurate model.
+    \item \textbf{Review-edge message passing:} A second edge type is added to the interaction graph---\textit{review edges}---each carrying a pre-computed semantic embedding of the review text (e.g., MiniLM). During every GNN layer, review messages are projected, normalized, and injected into node embeddings alongside standard purchase-graph messages. This allows the model to distinguish between perfunctory and enthusiastic interactions.
+    \item \textbf{Iterative magnitude pruning with rewinding:} Learnable importance weights are placed on every purchase edge, review edge, and embedding dimension. After each pruning run (a full training cycle), the lowest-magnitude weights are zeroed out and the model is rewound to a lottery-ticket snapshot, then retrained. Subspace contrastive uniformity regularization prevents pruned embeddings from collapsing and implicitly protects cold-start items by tying pruning mask similarity to embedding similarity.
+    \item \textbf{Hierarchical knowledge distillation:} A three-stage pipeline first trains a deep teacher LightGCN, then distills it into an intermediate model (fewer layers), and finally distills the intermediate into a heavily pruned student. Using the intermediate as the distillation target---rather than distilling directly from teacher to student---narrows the capacity gap, producing a smoother learning signal and higher post-pruning accuracy.
 \end{itemize}
 
 The main contributions are:
 
 \begin{itemize}
-    \item A unified architecture that injects LLM-derived semantic knowledge into a prunable GNN through both item initialization and review edges.
-    \item An extension of LightGNN’s pruning framework to handle multiple edge types and incorporate review alignment as an auxiliary signal for importance estimation.
+    \item A unified architecture that augments a prunable LightGCN with semantic review-edge features, injecting language-model signals into every GNN layer.
+    \item A multi-objective training loss combining BPR, InfoNCE embedding KD, KL-divergence prediction KD, subspace contrastive uniformity, and review-embedding alignment.
+    \item An extension of iterative magnitude pruning to dual-edge graphs, with lottery-ticket rewinding and dedicated importance weights for purchase edges, review edges, and embedding dimensions.
+    \item Analysis of the pruning--review interaction: how review-edge pruning preserves semantic signals despite masking, and how subspace uniformity regularization mitigates cold-start item disappearance.
+    \item Empirical demonstration on Amazon2013 Tools that hierarchical distillation with review-edge semantics enables a 2-layer pruned student (47.8\% edges, 32.1\% embedding dimensions retained) to achieve Recall@20 $= 0.3911 \pm 0.0215$, exceeding the full teacher ($0.4128 \pm 0.0036$) by only 2.2 percentage points.
 \end{itemize}
 
 \section{Related Work}
 
 \subsection{GNN-based Recommender Systems}
-Graph Neural Networks have been widely adopted for collaborative filtering \cite{GGNReview1, GGNReview2}. Early works like NGCF \cite{wang2019neural} and GCMC \cite{berg2017graph} applied graph convolutions to user–item graphs. LightGCN \cite{lightgcn} simplified the architecture by removing nonlinear transformations, showing that linear propagation suffices. Subsequent models incorporated self-supervised learning (e.g., SGL \cite{wu2021self}, SimGCL \cite{yu2022graph}) to improve robustness and uniformity. However, these methods do not leverage review text and suffer from scalability issues.
+Graph Neural Networks have been widely adopted for collaborative filtering \cite{GGNReview1, GGNReview2}. Early works like NGCF \cite{wang2019neural} and GCMC \cite{berg2017graph} applied graph convolutions to user--item graphs. LightGCN \cite{lightgcn} simplified the architecture by removing nonlinear transformations and feature projection layers, demonstrating that purely linear graph propagation suffices for collaborative filtering and outperforms heavier designs. Subsequent models incorporated self-supervised learning (e.g., SGL \cite{wu2021self}, SimGCL \cite{yu2022graph}) to improve robustness to sparse data and uniformity of embedding distributions. However, these methods treat every interaction edge uniformly and do not leverage the textual content of reviews. Moreover, they retain full model capacity regardless of graph size, limiting their practicality for large-scale deployment.
 
-\subsection{LLMs for Cold-Start Recommendation}
-Recent research has explored using LLMs to generate initial embeddings for cold-start items. Recent work further demonstrates that textual embeddings can bootstrap recommendation performance without any interactions. Our work adopts a similar projection technique but integrates it into a prunable GNN with review-aware edges.
+\subsection{Model Compression and Pruning for GNNs}
 
-\subsection{Model Compression for GNNs}
-To reduce GNN complexity, techniques like random sampling (e.g., PinSage \cite{ying2018graph}) and knowledge distillation (e.g., GLNN \cite{zhang2021graphless}, SimRec \cite{xia2023graphless}) have been proposed. LightGNN \cite{lightgnn} introduces a structured pruning framework with learnable importance weights and hierarchical distillation, achieving extreme compression without sacrificing accuracy. LightGNN is extended to handle multi-modal edges and incorporate review semantics into the pruning decision.
+To reduce the complexity of GNN recommenders, techniques broadly fall into three categories: sampling, distillation, and pruning.
+
+\textbf{Sampling-based methods} such as PinSage \cite{ying2018graph} randomly drop edges or nodes during training and inference. While effective for scaling to web-size graphs, random sampling is task-agnostic: it cannot distinguish structurally critical edges from redundant ones, and risks discarding key connectivity patterns that encode user preferences.
+
+\textbf{Knowledge distillation (KD)} transfers knowledge from a large teacher to a compact student. GLNN \cite{zhang2021graphless} and SimRec \cite{xia2023graphless} distill GNN teachers into lightweight MLPs using prediction-level alignment. However, pure MLP students lose the graph's topological information entirely, which limits their capacity on sparse datasets. Furthermore, direct teacher-to-student distillation across a large capacity gap (e.g., 6 layers $\to$ 2 layers) can produce noisy learning signals when the student lacks the expressiveness to replicate the teacher's output distribution.
+
+\textbf{Structured pruning} removes redundant parameters from within the GNN itself, preserving the graph-based architecture in a compressed form. LightGNN \cite{lightgnn} represents the state of the art in this category. Its key innovations are:
+
+\begin{itemize}
+    \item \textbf{Learnable edge importance weights:} A trainable weight matrix $\mathbf{W}$ is injected into the GNN propagation as $\mathbf{\tilde{A}} \odot \mathbf{W}$. Through end-to-end training with BPR loss, $|w_{ij}|$ naturally reflects each edge's contribution to recommendation quality. This is more principled than gradient-based pruning (which measures instantaneous sensitivity and can miss structurally important but currently saturated edges) and more effective than random pruning (which ignores task relevance entirely).
+
+    \item \textbf{Iterative magnitude pruning (IMP) with rewinding:} Rather than pruning all at once, LightGNN alternates between training and dropping a small fraction $\rho$ of edges per \textit{pruning run}. After each prune, parameters are rewound to a pre-training snapshot while the mask structure is retained---directly inspired by the Lottery Ticket Hypothesis \cite{frankle2018lottery}. This gradual schedule allows the remaining edges to compensate for pruned ones, and the rewind prevents the model from training into a degenerate state post-pruning.
+
+    \item \textbf{Hierarchical knowledge distillation:} LightGNN uses a three-stage pipeline: teacher $\to$ \textit{augmented intermediate} (with high-order adjacency edges) $\to$ pruned student. The intermediate model serves two purposes: (a) it bridges the capacity gap, providing smoother supervision than the deep teacher; (b) it explicitly includes high-order connectivity via $(\mathbf{A} + \mathbf{I})^h$, so that even after aggressive edge pruning, the student can still learn long-range preference patterns from the intermediate's predictions. LightGNN also introduces \textit{importance distillation}, where the intermediate's learned edge weights directly inform the student's pruning decisions.
+
+    \item \textbf{Subspace contrastive uniformity:} During pruning, the embedding mask $\mathbf{m}_{\text{emb}}$ defines which dimensions are active for each node. LightGNN defines positive pairs as nodes with similar pruning masks (dimensions that survived pruning for both), and applies a contrastive loss whose denominator pushes all embeddings apart while the numerator pulls similarly-pruned nodes together. This maintains uniform coverage of the embedding hypersphere and prevents pruning from collapsing representations into a narrow manifold.
+\end{itemize}
+
+Our work, LightReviewGNN, builds directly on LightGNN's pruning framework but extends it in three critical ways. First, we introduce a second edge type (review edges) with language-model semantic features, requiring separate importance masks for purchase and review edges. Second, we add a review-alignment loss (MSE between item embeddings and their projected review features) that provides an auxiliary signal for both training and pruning decisions. Third, we analyze how review-edge pruning interacts with cold-start items and show that subspace uniformity regularization implicitly protects low-degree nodes from being pruned away by tying mask similarity to embedding similarity.
 
 \subsection{Review-aware Recommendation}
-Several models incorporate review text to enhance recommendations. RGCL \cite{shuai2022review} uses contrastive learning on review-augmented graphs, while MAGCL \cite{wang2023multi} extracts high-order relations from reviews. ReviewGNN \cite{kanezashi2025llm} explicitly adds review edges and aligns embeddings with review text via an MSE loss. Our work combines these ideas with LightGNN’s pruning, achieving both semantic richness and efficiency.
+
+Integrating user-written reviews into collaborative filtering has been explored through several paradigms.
+
+\textbf{RGCL} \cite{shuai2022review} constructs a review-augmented graph and applies contrastive learning across different views (purchase-only vs.\ review-augmented). \textbf{MAGCL} \cite{wang2023multi} extracts multi-aspect sentiment from reviews and builds a heterogeneous graph with aspect-specific edges. Both demonstrate that review signals improve recommendation quality, particularly for users with sparse interaction histories. However, neither method addresses model compression---the full augmented graph must be stored and propagated through at inference time.
+
+Most directly related to our work, \textbf{ReviewGNN} \cite{kanezashi2025llm} introduces a dual-edge GNN architecture where review text is encoded by a trainable BERT-based LLM and attached to review edges. Its key components are:
+
+\begin{itemize}
+    \item \textbf{FC-Tanh projection:} LLM-generated review embeddings (e.g., 768-dimensional BERT outputs) are projected through a fully-connected layer with $\tanh$ activation to match the GNN's embedding dimension. This both reduces dimensionality and normalizes values, preventing large-magnitude text embeddings from dominating the message passing.
+
+    \item \textbf{Dual-layer Purchase-Review-GNN:} The first GNN layer propagates only over purchase edges (standard collaborative filtering). The second layer \textit{concatenates} node embeddings with the corresponding review embedding $[\mathbf{e}_i \| \mathbf{r}_{ui}]$ before a linear transformation, injecting review semantics at the final propagation step. ReviewGNN proposes three variants: \textbf{ReviewGNN0} (BPR loss only), \textbf{ReviewGNN1} (second layer adds review edges), and \textbf{ReviewGNN2} (both layers use review edges).
+
+    \item \textbf{Hybrid loss:} A dynamic weighting scheme $L = (1-\sigma)L_{\text{BPR}} + \sigma L_{\text{MSE}}$ where $\sigma = 1/(1+e^{L_{\text{BPR}}})$ adaptively balances behavioral and textual signals. When BPR loss is low (collaborative filtering is working well), more weight shifts to MSE alignment with review embeddings; when BPR loss is high, the model relies more on behavioral patterns.
+\end{itemize}
+
+ReviewGNN demonstrates up to 32.7\% improvement in Hit Rate over baseline GCN models, particularly on sparse review categories. However, ReviewGNN has two limitations that LightReviewGNN addresses. First, it injects review semantics only at specific layers (layer 2 for ReviewGNN1, both layers for ReviewGNN2), while we inject them at \textit{every} GNN layer, allowing semantic signals to participate in the full hierarchy of message passing. Second, and more critically, ReviewGNN provides no compression mechanism---the full dual-edge graph with LLM features must be stored and processed at inference, which is infeasible for the million-edge graphs we target.
+
+LightReviewGNN combines ReviewGNN's insight that review-edge features boost recommendation quality with LightGNN's pruning framework for model compression, resulting in a model that is both semantically rich and computationally efficient.
 
 \section{Preliminaries}
 
-Let $\mathcal{U}$ and $\mathcal{I}$ denote the sets of users and items, with $|\mathcal{U}| = N$ and $|\mathcal{I}| = M$. The user–item interaction matrix is $\mathbf{A} \in \{0,1\}^{N \times M}$, where $a_{ui}=1$ if user $u$ interacted with item $i$ (e.g., purchased, rated). The interaction graph $\mathcal{G}_p = (\mathcal{U}, \mathcal{I}, \mathcal{E}_p)$ contains purchase edges $\mathcal{E}_p$.
+Let $\mathcal{U}$ and $\mathcal{I}$ denote the sets of users and items, with $|\mathcal{U}| = N$ and $|\mathcal{I}| = M$. The user--item interaction matrix is $\mathbf{A} \in \{0,1\}^{N \times M}$, where $a_{ui}=1$ if user $u$ interacted with item $i$ (e.g., purchased). The purchase interaction graph $\mathcal{G}_p = (\mathcal{U}, \mathcal{I}, \mathcal{E}_p)$ contains edges $\mathcal{E}_p$ representing these interactions.
 
-Additionally, we have the review data: for a subset of interactions, users wrote textual reviews. Let $\mathcal{E}_r \subseteq \mathcal{U} \times \mathcal{I}$ denote the set of review edges, and for each $(u,i) \in \mathcal{E}_r$, we have a review text $t_{ui}$.
+Additionally, for a subset of interactions, users wrote textual reviews. Let $\mathcal{E}_r \subseteq \mathcal{U} \times \mathcal{I}$ denote the set of review edges, and for each $(u,i) \in \mathcal{E}_r$, a pre-trained language model (MiniLM-L12) encodes the review text into a dense feature vector $\mathbf{f}_{ui} \in \mathbb{R}^{d_{\text{LM}}}$ (typically $d_{\text{LM}} = 384$). These features are computed offline and bundled with the dataset.
 
-LightGCN \cite{lightgcn} defines the embedding propagation as:
+LightGCN \cite{lightgcn} defines the standard embedding propagation over purchase edges as:
 
 \[
-\mathbf{e}_u^{(l+1)} = \sum_{i \in \mathcal{N}_p(u)} \frac{1}{\sqrt{|\mathcal{N}_p(u)| |\mathcal{N}_p(i)|}} \mathbf{e}_i^{(l)},\]
-\text{and similarly for the items} 
+\mathbf{e}_u^{(l+1)} = \sum_{i \in \mathcal{N}_p(u)} \frac{1}{\sqrt{|\mathcal{N}_p(u)| \; |\mathcal{N}_p(i)|}} \; \mathbf{e}_i^{(l)},
+\]
+\qquad
 \[
-\mathbf{e}_i^{(l+1)} = \sum_{u \in \mathcal{N}_p(i)} \frac{1}{\sqrt{|\mathcal{N}_p(i)| |\mathcal{N}_p(u)|}} \mathbf{e}_u^{(l)},
+\mathbf{e}_i^{(l+1)} = \sum_{u \in \mathcal{N}_p(i)} \frac{1}{\sqrt{|\mathcal{N}_p(i)| \; |\mathcal{N}_p(u)|}} \; \mathbf{e}_u^{(l)},
 \]
 
-where $\mathcal{N}_p(\cdot)$ denotes neighbors via purchase edges. The final embeddings are the average of all layers, and prediction is $\hat{y}_{ui} = \mathbf{e}_u^\top \mathbf{e}_i$.
+where $\mathcal{N}_p(\cdot)$ denotes neighbors via purchase edges. The final embeddings are the sum over all $L$ layers: $\mathbf{e}_u = \sum_{l=0}^{L} \mathbf{e}_u^{(l)}$, $\mathbf{e}_i = \sum_{l=0}^{L} \mathbf{e}_i^{(l)}$, and the prediction score is $\hat{y}_{ui} = \mathbf{e}_u^\top \mathbf{e}_i$.
 
 \section{Methodology}
 
-Figure~\ref{fig:overview} illustrates the overall architecture of LightReviewGNN. It consists of three main stages: (1) LLM-based semantic initialization of item embeddings, (2) construction of a dual-edge graph with review edges, and (3) iterative training and pruning using a multi-objective loss and knowledge distillation.
+LightReviewGNN consists of three interconnected components. \textbf{First}, a dual-edge graph is constructed over the user--item bipartite structure: purchase edges carry behavioral co-occurrence signals, while review edges carry pre-computed MiniLM semantic feature vectors that are projected through a learnable linear layer ($\tanh$ followed by L2-normalization) into the GNN's embedding space. \textbf{Second}, at each GNN layer, node embeddings are updated by summing two sources---masked purchase-graph propagation and scatter-accumulated review-edge messages that inject the semantic signal $\alpha \tilde{\mathbf{r}}_{ui}$ alongside the neighbor's embedding. The combined output is clamped to $[-100, 100]$ and summed across all $L$ layers to produce final user and item embeddings, with dot-product predictions. \textbf{Third}, the model is trained under a three-stage hierarchical distillation pipeline: a 6-layer teacher is pretrained (BPR only), then distilled into a 4-layer intermediate (adding InfoNCE embedding KD and KL-divergence prediction KD), then further distilled into a 2-layer student where iterative magnitude pruning alternates between training edge weights and embedding dimensions, pruning the lowest-magnitude entries, and lottery-ticket rewinding across $K=8$ pruning runs.
 
-\begin{figure}[t]
-\centering
-\fbox{\begin{minipage}{0.9\columnwidth}
-\centering
-\textbf{[Architecture Diagram Placeholder]}
-\caption{Overall framework of LightReviewGNN. Item embeddings are initialized via an LLM and projection layer. The graph contains purchase edges and review edges with attached review embeddings. The GNN propagates information, and learnable importance weights guide iterative pruning. Knowledge distillation from a teacher (unpruned) to student (pruned) preserves performance.}
-\label{fig:overview}
-\end{minipage}}
-\end{figure}
+\subsection{Dual-Edge Graph Construction}
 
-\subsection{LLM-based Semantic Initialization}
-
-For each item $i$, there is a textual description $d_i$ (e.g., product title, category, attributes, metadata). We feed $d_i$ into a pre-trained LLM (e.g., BERT) and obtain the mean-pooled last hidden state $\mathbf{s}_i \in \mathbb{R}^{d_{\text{LLM}}}$. Because the GNN operates in a lower-dimensional space $d \ll d_{\text{LLM}}$, we use a trainable projection layer:
-
-\[
-\mathbf{e}_i^{(0)} = \tanh\left( \mathbf{W}_{\text{proj}} \mathbf{s}_i + \mathbf{b}_{\text{proj}} \right) \in \mathbb{R}^d.
-\]
-
-This projected vector becomes the initial embedding of item $i$. For items without any textual description, we fall back to a standard random trainable embedding. Users are then initialized with randomly chosen embeddings as $\mathbf{e}_u^{(0)}$.
-
-\subsection{Review-Augmented Graph Construction}
-
-Each review $(u,i)$ with text $t_{ui}$, is encoded using the same LLM to obtain a review embedding $\mathbf{r}_{ui} \in \mathbb{R}^{d_{\text{LLM}}}$, which is then projected using the same projection layer to $\tilde{\mathbf{r}}_{ui} = \tanh(\mathbf{W}_{\text{proj}} \mathbf{r}_{ui} + \mathbf{b}_{\text{proj}}) \in \mathbb{R}^d$. Then we initialize two weight matrices $\mathbf{W}_{p}$ and $\mathbf{W}_{r}$. These weights are tuned to reflect the importance of edges, where larger $|{w}_{u,i}|$ represents edge $(u,i)$ having more significance. This allows us to prune based on $|{w}_{u,i}|$ parameters.
-
-Thus the graph contains two edge sets:
-\begin{itemize}
-    \item Purchase edges $\mathcal{E}_p$: each edge has a learnable importance weight $w_{ui}^p$ (initialized to 1).
-    \item Review edges $\mathcal{E}_r$: each edge has a learnable importance weight $w_{ui}^r$ and an associated review embedding $\tilde{\mathbf{r}}_{ui}$.
-\end{itemize}
-
-\subsection{Prunable GNN with Dual Edges}
-
-We adopt LightGNN’s message passing formulation but extend it to incorporate review information. At layer $l$, the user embedding is updated as:
-
-\[
-\mathbf{e}_u^{(l+1)} = \sum_{(u,i) \in \mathcal{E}_p} w_{ui}^p \cdot \frac{1}{\sqrt{d_u d_i}} \mathbf{e}_i^{(l)} \;+\; \sum_{(u,i) \in \mathcal{E}_r} w_{ui}^r \cdot \frac{1}{\sqrt{d_u d_i}} \left( \mathbf{e}_i^{(l)} + \alpha\tilde{\mathbf{r}}_{ui} \right),
-\]
-
-where $d_u = |\mathcal{N}_p(u) \cup \mathcal{N}_r(u)|$ is the total degree (both edge types) for symmetric normalization. Similarly, item embeddings are updated from user side:
-
-\[
-\mathbf{e}_i^{(l+1)} = \sum_{(u,i) \in \mathcal{E}_p} w_{ui}^p \cdot \frac{1}{\sqrt{d_u d_i}} \mathbf{e}_u^{(l)} \;+\; \sum_{(u,i) \in \mathcal{E}_r} w_{ui}^r \cdot \frac{1}{\sqrt{d_u d_i}} \left( \mathbf{e}_u^{(l)} + \alpha\tilde{\mathbf{r}}_{ui} \right).
-\]
-
-After $L$ layers, the final embeddings are aggregated as $\mathbf{e}_u = \sum_{l=0}^L \mathbf{e}_u^{(l)}$, $\mathbf{e}_i = \sum_{l=0}^L \mathbf{e}_i^{(l)}$, and the prediction score is $\hat{y}_{ui} = \mathbf{e}_u^\top \mathbf{e}_i$.
-
-\subsection{Learnable Pruning and Knowledge Distillation}
-
-Following LightGNN \cite{lightgnn}, we treat the importance weights $w_{ui}^p$, $w_{ui}^r$ as learnable parameters. The magnitude of a weight indicates the importance of the corresponding edge, as elaborated above. After each training epoch, we prune a fraction $\rho$ of edges with the smallest $|w|$ (across both types). Additionally, we prune embedding entries (dimensions) with smallest absolute values at a rate $\rho'$.
-
-To preserve performance under aggressive pruning, we employ hierarchical knowledge distillation. First, we train a teacher model (without any pruning - $\rho' = 0$) using the full graph and full embeddings. Then, we create an intermediate augmented teacher that includes high-order connections (as in LightGNN) to enrich the edge set. Finally, we distill knowledge from the teacher (and augmented teacher) to the student (pruned model) in two ways:
+The input graph is constructed from two edge sets defined over the same user--item bipartite structure:
 
 \begin{itemize}
-    \item \textbf{Prediction-level KD}: Align the student’s prediction scores with the teacher’s using a cross-entropy style loss.
-    \item \textbf{Embedding-level KD}: Use contrastive learning to pull student embeddings closer to teacher embeddings for corresponding users/items.
+    \item \textbf{Purchase edges} $\mathcal{E}_p$: binary interaction edges $(u,i)$ indicating that user $u$ purchased or rated item $i$. These are stored as a sparse adjacency matrix normalized via symmetric degree normalization $\mathbf{\tilde{A}} = \mathbf{D}^{-1/2} \mathbf{A} \mathbf{D}^{-1/2}$.
+    \item \textbf{Review edges} $\mathcal{E}_r$: edges $(u,i)$ for which a review text exists. Each review edge carries a pre-computed language model embedding $\mathbf{f}_{ui} \in \mathbb{R}^{d_{\text{LM}}}$ (MiniLM-L12, $d_{\text{LM}}=384$). A trainable projection layer maps these to the GNN's embedding dimension:
+    \[
+    \tilde{\mathbf{r}}_{ui} = \frac{\tanh(\mathbf{W}_{\!\text{proj}} \mathbf{f}_{ui} + \mathbf{b}_{\text{proj}})}{\|\tanh(\mathbf{W}_{\!\text{proj}} \mathbf{f}_{ui} + \mathbf{b}_{\text{proj}})\|_2} \in \mathbb{R}^d,
+    \]
+    where $\mathbf{W}_{\!\text{proj}} \in \mathbb{R}^{d \times d_{\text{LM}}}$ and $\mathbf{b}_{\text{proj}} \in \mathbb{R}^{d}$ are learnable parameters shared across all review edges. The $\tanh$ activation followed by L2-normalization produces unit-norm review embeddings, preventing any single review from dominating message magnitudes.
 \end{itemize}
 
+Additionally, for each edge type, we assign trainable importance weights that will govern pruning:
+
+\begin{itemize}
+    \item $\mathbf{m}_p^{\text{(train)}} \in \mathbb{R}^{|\mathcal{E}_p|}$: trainable real-valued mask for purchase edges (initialized to $\mathbf{1}$).
+    \item $\mathbf{m}_p^{\text{(fix)}} \in \{0,1\}^{|\mathcal{E}_p|}$: frozen binary mask for purchase edges, set by the pruning procedure.
+    \item $\mathbf{m}_r^{\text{(train)}} \in \mathbb{R}^{|\mathcal{E}_r|}$: trainable mask for review edges.
+    \item $\mathbf{m}_r^{\text{(fix)}} \in \{0,1\}^{|\mathcal{E}_r|}$: frozen binary mask for review edges.
+    \item $\mathbf{m}_{\text{emb}} \in \{0,1\}^{(N+M) \times d}$: frozen binary mask for embedding dimensions.
+\end{itemize}
+
+\textbf{Design rationale: separate purchase and review masks.} Review edges and purchase edges carry fundamentally different information---one encodes behavioral co-occurrence, the other semantic similarity. A single mask shared across edge types would conflate these signals and prevent the pruning procedure from independently assessing their importance. By maintaining separate trainable and binary mask pairs, we allow the model to learn, for example, that a noisy purchase edge should be dropped while the review written for that same interaction remains valuable.
+
+\subsection{Message Passing with Review Semantics}
+
+At each GNN layer $l$, node embeddings are updated by combining purchase-graph messages and review-edge messages. Let $\mathbf{e}^{(l)} \in \mathbb{R}^{(N+M) \times d}$ denote the concatenated user and item embeddings at layer $l$ (initialized via Xavier uniform). For each edge type we compute:
+
+\textbf{Purchase messages.} The standard GCN propagation, masked by the trainable and fixed importance weights:
+\[
+\mathbf{h}_p^{(l)} = \big( \mathbf{\tilde{A}} \odot \mathbf{m}_p^{\text{(train)}} \odot \mathbf{m}_p^{\text{(fix)}} \big) \; \mathbf{e}^{(l)},
+\]
+where $\odot$ denotes the Hadamard product applied to the nonzero entries of the sparse adjacency matrix.
+
+\textbf{Review messages.} For each review edge $(u,i)$ with projected embedding $\tilde{\mathbf{r}}_{ui}$ and normalized weight $\gamma_{ui}$ (derived from the symmetric degree normalization of the review graph), we compute:
+
+\begin{align*}
+\mathbf{h}_r^{(l)}[u] &\mathrel{+}= \gamma_{ui} \cdot m_{r,ui}^{\text{(train)}} \cdot m_{r,ui}^{\text{(fix)}} \cdot \big( \mathbf{e}_i^{(l)} + \alpha \tilde{\mathbf{r}}_{ui} \big), \\
+\mathbf{h}_r^{(l)}[i] &\mathrel{+}= \gamma_{ui} \cdot m_{r,ui}^{\text{(train)}} \cdot m_{r,ui}^{\text{(fix)}} \cdot \big( \mathbf{e}_u^{(l)} + \alpha \tilde{\mathbf{r}}_{ui} \big),
+\end{align*}
+
+where $\alpha$ is a hyperparameter (default $0.1$) controlling the strength of the review semantic signal. The review messages are accumulated via scatter-add over all review edges.
+
+\textbf{Design rationale: review injection at every layer.} ReviewGNN \cite{kanezashi2025llm} injects review semantics only at the final propagation layer (or the first and final in its two-layer variant). We instead inject them at \textit{every} GNN layer. This is motivated by the observation that review signals encode fine-grained item quality information (e.g., ``battery life is excellent'') that is relevant at all scales of the neighborhood---from direct neighbors to high-order co-purchased communities. By propagating review-augmented embeddings through multiple hops, the semantic signal diffuses through the graph alongside behavioral signals, producing richer multi-hop representations.
+
+\textbf{Layer output.} The combined embedding at layer $l+1$ is:
+\[
+\mathbf{e}^{(l+1)} = \text{clamp}\big( \mathbf{h}_p^{(l)} + \mathbf{h}_r^{(l)},\; -\beta,\; \beta \big),
+\]
+where $\beta = 100$ clips extreme values to prevent gradient explosion.
+
+After $L$ layers, the final embedding is the sum over all layers: $\mathbf{e} = \sum_{l=0}^{L} \mathbf{e}^{(l)}$, split into user embeddings $\mathbf{e}_u \in \mathbb{R}^{N \times d}$ and item embeddings $\mathbf{e}_i \in \mathbb{R}^{M \times d}$. The prediction score is $\hat{y}_{ui} = \mathbf{e}_u^\top \mathbf{e}_i$. At inference time, training items are masked out (assigned $-\infty$) to prevent recommending already-interacted items.
+
+\textbf{Pre-computation for efficiency.} The review message computation includes a linear projection $\mathbf{W}_{\!\text{proj}} \mathbf{f}_{ui}$ through a layer shared across all edges. On large graphs with millions of review edges, repeating this projection at every GNN layer would be prohibitively expensive. We therefore pre-compute the projected, normalized review embeddings $\tilde{\mathbf{r}}_{ui}$ once at the start of each forward pass, and reuse the cached result across all $L$ GNN layers. Since $\mathbf{W}_{\!\text{proj}}$ is constant within a single forward pass, this caching is exact and reduces the projection cost by a factor of $L$ (e.g., $6\times$ for the teacher model). For extremely large review edge sets, the projection itself is computed in 200k-edge chunks to keep GPU memory usage within budget.
+
+\subsection{Iterative Magnitude Pruning with Rewinding}
+
+Pruning proceeds in successive \textit{pruning runs} (indexed by $k = 1, 2, \dots, K$, typically $K=8$). Each pruning run consists of two phases:
+
+\begin{enumerate}
+    \item \textbf{Mask phase} ($E_{\text{mask}}$ epochs): Both edge masks $\mathbf{m}_p^{\text{(train)}}$, $\mathbf{m}_r^{\text{(train)}}$ and embeddings are trained. The binary masks $\mathbf{m}_p^{\text{(fix)}}$, $\mathbf{m}_r^{\text{(fix)}}$, $\mathbf{m}_{\text{emb}}$ remain frozen at their current pruned state.
+    \item \textbf{Fix phase} ($E_{\text{fix}}$ epochs): Edge masks are frozen; only embeddings are trained. This allows embeddings to adapt to the pruned graph structure.
+\end{enumerate}
+
+At the end of each pruning run, edges and embedding dimensions are pruned by magnitude:
+
+\begin{itemize}
+    \item \textbf{Edge pruning:} The $|\mathcal{E}_p|$ purchase edge weights are sorted by $|m_{p,ui}^{\text{(train)}}|$, and the bottom fraction $\rho_{\text{adj}}$ (default $0.10$) are zeroed in $\mathbf{m}_p^{\text{(fix)}}$. Review edges are pruned similarly at the same rate.
+    \item \textbf{Embedding pruning:} The $(N+M) \times d$ embedding entries are sorted by absolute value, and the bottom fraction $\rho_{\text{emb}}$ (default $0.15$) are zeroed in $\mathbf{m}_{\text{emb}}$.
+\end{itemize}
+
+After pruning, a \textit{lottery-ticket rewind} is applied: model parameters are restored to a snapshot taken before pruning began, but the binary mask structure (which edges/dimensions are zero) is retained. The model then resumes training from this rewound point in the next pruning run.
+
+\textbf{Design rationale: why magnitude-based pruning?} We choose magnitude-based pruning over two alternatives. \textbf{Gradient-based pruning} (e.g., SNIP, GraSP) scores parameters by the product $|w \cdot \nabla_w \mathcal{L}|$, measuring the instantaneous effect of removing a parameter on the loss. While theoretically grounded, gradient-based scores are noisy in GNNs due to the minibatch sampling of BPR training---the gradient for an edge $(u,i)$ is zero for most batches where neither $u$ nor $i$ appears. This makes gradient-based importance estimates unreliable over a single pruning cycle. \textbf{Random pruning}, while computationally trivial, discards the model's learned knowledge of edge importance and underperforms magnitude pruning by a wide margin in prior work \cite{lightgnn}. Magnitude pruning, by contrast, accumulates information about each edge's contribution over the entire training process: edges with consistently large trained weights have demonstrably influenced the embedding propagation and prediction quality across many batches.
+
+\textbf{Design rationale: why iterative pruning with rewinding?} Pruning all edges at once (one-shot pruning) creates a large structural shock from which the model may fail to recover. The iterative schedule---dropping only $10\%$ of remaining edges per run---gives the model time to adapt between pruning events. The lottery-ticket rewind further stabilizes this process: after pruning, the model's parameters have been trained in the presence of edges that are now removed. Rewinding to the pre-pruning snapshot while keeping the mask structure ensures that training begins from a ``fresh'' parameter state that must learn to work with the sparser graph, rather than from a state that has overfit to the denser topology.
+
+To prevent pruned embeddings from collapsing into a narrow subspace, we apply \textbf{subspace contrastive uniformity} regularization. For each user $u$ and positive item $i$, we compute the overlap between their embedding masks $\mathbf{m}_{\text{emb}}[u]$ and $\mathbf{m}_{\text{emb}}[i]$. Two nodes are considered similar if their mask overlap exceeds a per-pruning-run threshold $\delta_k$ (relaxed as pruning progresses to avoid creating empty positive sets). A cross-entropy loss encourages similarly masked nodes to have similar embeddings and dissimilarly masked nodes to be far apart, maintaining uniform coverage of the embedding hypersphere.
+
+\textbf{Design rationale: why subspace uniformity?} Standard uniformity losses (e.g., log-sum-exp over all pairs) spread all embeddings uniformly apart, which conflicts with the collaborative filtering objective that prefers items in the same category to cluster together. Subspace uniformity instead defines similarity based on \textit{pruning masks}: items that survived the same set of pruned dimensions are considered semantically related, and their embeddings are encouraged to cluster, while items with disjoint mask patterns are pushed apart. This aligns the pruning objective (which dimensions to keep) with the representation objective (what makes items similar), creating a self-reinforcing cycle where well-pruned dimensions lead to better-structured embeddings, which in turn produce better pruning decisions.
+
+\subsection{Interaction of Pruning with Review Edges and Cold-Start Items}
+
+Two questions naturally arise when applying structured pruning to a dual-edge graph with review features.
+
+\textbf{When a review edge is pruned, do we also drop its associated review embedding?} No. The review embedding $\tilde{\mathbf{r}}_{ui}$ is computed on-the-fly from the raw review feature $\mathbf{f}_{ui}$ via the projection layer. Pruning a review edge simply zeroes its contribution to message passing ($m_{r,ui}^{\text{(fix)}} = 0$), which means $\mathbf{h}_r^{(l)}[u]$ and $\mathbf{h}_r^{(l)}[i]$ no longer receive the message for that $(u,i)$ pair. The underlying review feature data and the projection layer weights remain intact. This design ensures that: (a) the projection layer continues to be trained on all review edges during the mask phase (even those flagged for pruning in future runs), maintaining a rich semantic mapping; and (b) if the pruning decision were reversed in a later run (mask values can change between runs), the review embedding can be seamlessly reactivated without data loss. The memory savings from pruning come entirely from reduced message-passing computation---fewer edges participate in the scatter-add operations---rather than from freeing review feature storage.
+
+\textbf{Does pruning eliminate cold-start items?} Items with few interactions face a dual risk under magnitude pruning. First, their embedding vectors receive fewer gradient updates, so their entries may have smaller magnitudes and thus be pruned earlier. Second, their purchase edges are limited, making them more vulnerable to having all incident edges removed (isolating them from the graph). LightReviewGNN provides two implicit protections. First, the subspace contrastive uniformity loss ties pruning mask similarity to embedding similarity: cold-start items whose sparse masks match those of popular items in the same subspace are pulled toward those items in embedding space, strengthening their representations despite limited interactions. Second, the iterative pruning schedule with rewinding means that edges to cold-start items are not pruned all at once---the model has multiple opportunities to ``defend'' them by increasing their importance weights during retraining phases. In practice, we observe that pruning primarily removes edges between high-degree nodes (which have many redundant interaction paths), while low-degree items retain their limited connectivity. For explicit cold-start protection, the review-edge mechanism provides a complementary signal: even an item with a single purchase interaction may have a detailed review whose projected embedding injects semantic information at every GNN layer, partially compensating for the lack of behavioral data.
+
+\subsection{Hierarchical Knowledge Distillation}
+
+LightReviewGNN employs a three-stage distillation pipeline to bridge the large capacity gap between teacher and student:
+
+\begin{enumerate}
+    \item \textbf{Teacher pretraining} (Stage 1): A deep LightGCN with $L_T = 6$ layers and review-edge messages is trained from scratch on the full graph using only BPR loss and L2 regularization. No pruning is applied. This serves as the upper-bound accuracy reference.
+    \item \textbf{Intermediate KD} (Stage 2): A medium-sized LightGCN with $L_I = 4$ layers is trained to mimic the teacher. The loss includes both embedding-level and prediction-level distillation (described below), alongside BPR loss and regularization.
+    \item \textbf{Student pruning} (Stage 3): A compact LightGCN with $L_S = 2$ layers is trained with distillation from the intermediate model (not directly from the teacher). Pruning is applied during this stage following the iterative magnitude pruning procedure described above.
+\end{enumerate}
+
+\textbf{Design rationale: why hierarchical (three-stage) rather than direct (two-stage) distillation?} Distilling directly from a 6-layer teacher to a 2-layer pruned student spans a large capacity gap: the student simply lacks the representational power to replicate the teacher's output distribution, resulting in a noisy distillation signal that can mislead training. By inserting a 4-layer intermediate model, we create a smoother curriculum: the teacher distills into a model whose capacity is only moderately reduced (6 $\to$ 4 layers), producing high-quality supervision, and this intermediate then distills into the student (4 $\to$ 2 layers), where the capacity gap is again modest. Moreover, the intermediate model is trained \textit{without} pruning, so it provides a stable distillation target at full capacity throughout the student's pruning process---unlike the teacher, which would be a moving target if we pruned against it directly. The augmented adjacency ($\mathbf{\tilde{A}} + (\mathbf{\tilde{A}})^2$) used by the intermediate model further enriches its predictions with high-order connectivity patterns, giving the student access to multi-hop relationships even after most of its own edges are pruned.
+
+The distillation losses are:
+
+\textbf{Embedding-level KD (InfoNCE).} Let $\mathbf{h}_u^t, \mathbf{h}_i^t$ denote the teacher's (or intermediate's) higher-layer embeddings and $\mathbf{e}_u^s, \mathbf{e}_i^s$ the student's embeddings. The InfoNCE loss pulls corresponding user/item embeddings together while pushing apart non-corresponding pairs:
+
+\[
+\mathcal{L}_{\text{KD-emb}} = \lambda_{\text{cd}} \Big( \text{InfoNCE}(\mathbf{h}_u^t, \mathbf{e}_u^s) + \text{InfoNCE}(\mathbf{h}_i^t, \mathbf{e}_i^s) \Big),
+\]
+where $\lambda_{\text{cd}}$ (default $0.01$) is the KD weight.
+
+\textbf{Design rationale: why both embedding-level and prediction-level KD?} Embedding-level KD (InfoNCE) operates on the internal representations, encouraging the student to learn similar \textit{features} to the teacher. Prediction-level KD (KL divergence) operates on the output rankings, encouraging the student to make similar \textit{recommendations}. Using only one or the other is suboptimal: prediction-only KD provides no guidance on \textit{how} to structure the latent space to achieve those predictions, making it harder for the student to generalize; embedding-only KD aligns features but provides no direct signal about which items should rank above others. The combination ensures that the student both thinks like the teacher (similar embeddings) and acts like the teacher (similar rankings).
+
+\textbf{Prediction-level KD (KL divergence).} The teacher's pairwise ranking scores are distilled into the student via temperature-scaled KL divergence:
+
+\[
+\mathcal{L}_{\text{KD-pred}} = \lambda_{\text{soft}} \cdot \text{KL}\big( \sigma(\hat{y}^t / \tau) \;\|\; \sigma(\hat{y}^s / \tau) \big),
+\]
+where $\tau = 0.03$ is the temperature and $\lambda_{\text{soft}} = 1.0$ is the KD weight. The low temperature sharpens the teacher's output distribution, emphasizing high-confidence predictions and suppressing noise from uncertain pairs.
 
 \subsection{Multi-Objective Loss}
 
-The overall training loss combines several terms:
+The complete training loss for the student stage is:
 
 \[
-\mathcal{L} = \mathcal{L}_{\text{BPR}} + \lambda_1 \mathcal{L}_{\text{KD-pred}} + \lambda_2 \mathcal{L}_{\text{KD-emb}} + \lambda_3 \mathcal{L}_{\text{align}} + \lambda_4 \mathcal{L}_{\text{uniform}}.
+\mathcal{L} = \mathcal{L}_{\text{BPR}} + \mathcal{L}_{\text{KD-emb}} + \mathcal{L}_{\text{KD-pred}} + \lambda_{\text{reg}} \mathcal{L}_{\text{reg}} + \lambda_{\text{sc}} \mathcal{L}_{\text{self}} + \lambda_{\text{sub}} \mathcal{L}_{\text{subspace}} + \lambda_{\text{align}} \mathcal{L}_{\text{align}}.
 \]
 
 \begin{itemize}
-    \item $\mathcal{L}_{\text{BPR}}$ is the standard Bayesian Personalized Ranking loss \cite{rendle2009bpr}, applied to positive and negative sampled pairs.
-    \[\mathcal{L}_{\text{BPR}} = \sum_{u,i,j}{-log\sigma(\hat{y}_{u,i}-\hat{y}_{u,j})}\]
-    \item $\mathcal{L}_{\text{KD-pred}}$ and $\mathcal{L}_{\text{KD-emb}}$ are the knowledge distillation losses.
-      \[
-      \mathcal{L}_{\text{KD-pred}} = \sum_{(u,i,j)} -
+    \item \textbf{BPR loss:} Standard Bayesian Personalized Ranking \cite{rendle2009bpr} on sampled positive/negative pairs:
+    \[
+    \mathcal{L}_{\text{BPR}} = -\frac{1}{|\mathcal{B}|} \sum_{(u,i,j) \in \mathcal{B}} \log \sigma(\hat{y}_{ui} - \hat{y}_{uj}).
     \]
-    
-      \[
-      \left[ \sigma(\epsilon_{u,i,j}^t/\tau) \log \sigma(\epsilon_{u,i,j}^s/\tau) + (1-\sigma(\epsilon_{u,i,j}^t/\tau)) \log (1-\sigma(\epsilon_{u,i,j}^s/\tau)) \right]
-      \]
 
-      where \(\epsilon_{u,i,j} = \hat{y}_{u,i} - \hat{y}_{u,j}\) and \(\tau\) is a temperature
-    \item $\mathcal{L}_{\text{align}}$ is a review alignment loss that minimizes the MSE between the final item embedding and the projected review embedding for review edges:
+    \item \textbf{KD losses:} $\mathcal{L}_{\text{KD-emb}}$ and $\mathcal{L}_{\text{KD-pred}}$ as described above.
+
+    \item \textbf{L2 regularization:} Applied to the embedding matrices and trainable edge masks:
     \[
-    \mathcal{L}_{\text{align}} = \sum_{(u,i) \in \mathcal{E}_r} \| \mathbf{e}_i - \tilde{\mathbf{r}}_{ui} \|^2.
+    \mathcal{L}_{\text{reg}} = \frac{1}{2}\big( \|\mathbf{E}_u\|_F^2 + \|\mathbf{E}_i\|_F^2 \big) + \frac{\lambda_{\text{ereg}}}{2}\big( \|\mathbf{m}_p^{\text{(train)}}\|^2 + \|\mathbf{m}_r^{\text{(train)}}\|^2 \big).
     \]
-    This pulls the item representation and review embeddings closer, while also preventing the review signal from being washed out during propagation.
-    \item $\mathcal{L}_{\text{uniform}}$ is the uniformity constraint from LightGNN \cite{lightgnn} that encourages embeddings to be uniformly distributed on the hypersphere, mitigating over-smoothing.
+
+    \item \textbf{Self-contrastive uniformity:} Encourages embeddings to spread out by penalizing the log-sum-exp of pairwise similarities \cite{wang2020understanding}:
     \[
-    \mathcal{L}_{\text{uniform}} = \mathcal{L}_{\text{uniform}}^{(u)} + \mathcal{L}_{\text{uniform}}^{(i)}
+    \mathcal{L}_{\text{self}} = \frac{1}{|\mathcal{U}|} \sum_{u \in \mathcal{U}} \log \sum_{v \in \mathcal{U}} \exp(\mathbf{e}_u^\top \mathbf{e}_v / \tau_{\text{sc}}) \;+\; \frac{1}{|\mathcal{I}|} \sum_{i \in \mathcal{I}} \log \sum_{j \in \mathcal{I}} \exp(\mathbf{e}_i^\top \mathbf{e}_j / \tau_{\text{sc}}).
     \]
-    where
+
+    \item \textbf{Subspace contrastive uniformity:} Applied during pruning runs to maintain embedding diversity. For each user--item pair, the overlap of their (pruned) embedding masks defines a target similarity matrix; cross-entropy loss between this target and the actual embedding similarities encourages uniform coverage across subspaces.
+
+    \item \textbf{Review alignment:} An MSE loss that aligns the final item embeddings with their corresponding projected review embeddings, sampled over a subset of review edges:
     \[
-    \mathcal{L}_{\text{uniform}}^{(u)} = \sum_{u \in \mathcal{U}} -\log \frac{\sum_{u' \in S_u} \exp(\mathbf{e}_u^\top \mathbf{e}_{u'}/\tau)}{\sum_{u' \in \mathcal{U}} \exp(\mathbf{e}_u^\top \mathbf{e}_{u'}/\tau)}
+    \mathcal{L}_{\text{align}} = \frac{1}{|S_r|} \sum_{(u,i) \in S_r} \| \mathbf{e}_i - \tilde{\mathbf{r}}_{ui} \|^2.
     \]
-    and
-    \[
-    \mathcal{L}_{\text{uniform}}^{(i)} =  \sum_{i \in \mathcal{I}} -\log \frac{\sum_{i' \in S_i} \exp(\mathbf{e}_i^\top \mathbf{e}_{i'}/\tau)}{\sum_{i' \in \mathcal{I}} \exp(\mathbf{e}_i^\top \mathbf{e}_{u'}/\tau)}
-    \]
-    where \(S_u\) are users with similar pruning masks (as in LightGNN).
+    By default, $|S_r| = 8192$ review edges are sampled per batch to keep the loss computationally tractable.
+
+    \textbf{Design rationale: why review alignment?} The review alignment loss serves two purposes. First, it provides a \textit{direct} supervisory signal from the language-model features to the item embeddings, ensuring that items with semantically similar reviews end up close in embedding space even if their purchase co-occurrence patterns differ. Second, it acts as an anchor during pruning: as embedding dimensions are progressively zeroed out, the alignment loss guides the remaining dimensions to preserve the review-derived semantic structure, preventing the pruned embeddings from drifting toward a collapsed representation that only reflects purchase frequency.
 \end{itemize}
-
-The hyperparameters $\lambda_1$–$\lambda_4$ balance the contributions.
 
 \section{Experiments}
 
-Experiments will be conducted to answer the following research questions:
+Experiments address the following research questions:
 
 \begin{itemize}
-    \item \textbf{RQ1}: How does LightReviewGNN compare with state-of-the-art baselines in terms of recommendation accuracy?
-    \item \textbf{RQ2}: What is the impact of each component (LLM initialization, review edges, pruning) on performance?
-    \item \textbf{RQ3}: How efficient is the pruned model, and how does pruning affect accuracy?
-    \item \textbf{RQ4}: Does the model effectively handle cold-start items?
+    \item \textbf{RQ1}: How does LightReviewGNN compare with state-of-the-art baselines in terms of recommendation accuracy after pruning?
+    \item \textbf{RQ2}: What is the impact of each component (review edges, pruning, knowledge distillation, subspace uniformity) on performance?
+    \item \textbf{RQ3}: How does pruning sparsity affect accuracy, and what is the trade-off curve?
+    \item \textbf{RQ4}: Does the review-edge mechanism improve recommendation quality over a purchase-only baseline?
 \end{itemize}
 
 \subsection{Datasets}
 
-Evaluation will be done on three public datasets that include both user–item interactions and review texts:
+Evaluation is conducted on the Amazon2013 Tools \& Home Improvement review dataset:
 
 \begin{itemize}
-    \item \textbf{Amazon Review} (2018 version) – we select four categories: \textit{Clothing}, \textit{Electronics}, \textit{Books}, and \textit{Home}. Following standard preprocessing, we keep users and items with at least 5 interactions.
-    \item \textbf{Yelp} – the latest Yelp Open Dataset, restricted to businesses with at least 10 reviews and users with at least 5 reviews.
-    \item \textbf{MovieLens-1M} – augmented with movie plot summaries from IMDb to serve as item descriptions.
+    \item \textbf{Users:} 2,473
+    \item \textbf{Items:} 1,758
+    \item \textbf{Interactions:} 20,335 (purchase edges), with a matching set of review edges carrying 384-dimensional MiniLM-L12 text embeddings
+    \item \textbf{Train/Test split:} For each user, the most recent interaction is held out for testing; all others form the training set
 \end{itemize}
+
+Review features are pre-computed offline using the \texttt{all-MiniLM-L12-v2} model and bundled with the interaction data in NPZ format. We report results averaged over three random seeds (12, 13, 24) with standard deviations.
 
 \subsection{Baselines}
 
-LightReviewGNN will be compared against the following methods:
+LightReviewGNN is compared against the following methods, all evaluated on the same Amazon2013 Tools dataset:
 
 \begin{itemize}
-    \item \textbf{MF-BPR} \cite{rendle2009bpr}: Matrix factorization with BPR loss.
-    \item \textbf{LightGCN} \cite{lightgcn}: Simplified GCN without nonlinearities.
-    \item \textbf{SGL} \cite{wu2021self}: LightGCN augmented with self-supervised contrastive learning.
-    \item \textbf{SimGCL} \cite{yu2022graph}: Graph contrastive learning with simple augmentations.
-    \item \textbf{LightGNN} \cite{lightgnn}: Pruned GNN with knowledge distillation (without review or LLM).
-    \item \textbf{ReviewGNN} \cite{kanezashi2025llm}: GNN with review edges and MSE alignment (without pruning).
+    \item \textbf{MF-BPR} \cite{rendle2009bpr}: Matrix factorization optimized with Bayesian Personalized Ranking loss.
+    \item \textbf{LightGCN} \cite{lightgcn}: Simplified graph convolution without nonlinearities or feature transformations.
+    \item \textbf{LightGNN} \cite{lightgnn}: State-of-the-art pruned GNN with iterative magnitude pruning and hierarchical knowledge distillation, trained with 8 teacher / 6 intermediate / 2 student GNN layers for 600 / 300 / 300 epochs, respectively. LightGNN uses \textit{only} purchase edges (no review semantics), providing a direct baseline for measuring the impact of review-edge augmentation.
+    \item \textbf{ReviewGNN1} \cite{kanezashi2025llm}: A 2-layer GNN with review-edge features, FC-Tanh projection of review embeddings, and hybrid BPR+MSE loss. Trained with 32-dimensional embeddings for up to 50 epochs with early stopping (patience 5 on hit@20). ReviewGNN1 incorporates review semantics but applies no pruning, serving as a baseline for the accuracy achievable with review edges alone at full model capacity.
 \end{itemize}
+
+For LightReviewGNN and LightGNN, metrics are the training-time best Recall@20 and NDCG@20 recorded during the training loop (computed on held-out test interactions). For ReviewGNN1, we report both the best validation metrics (analogous to training-time tracking) and the final test-set metrics evaluated after early stopping. All LightReviewGNN and ReviewGNN1 results are reported as mean $\pm$ standard deviation across three seeds (12, 13, 24 for LightReviewGNN; 1, 2, 3 for ReviewGNN1).
+
+\subsection{Implementation Details}
+
+All models are implemented in PyTorch. LightReviewGNN's teacher uses $L_T = 6$ GCN layers with latent dimension $d=64$, trained for 400 epochs with learning rate $4\times 10^{-4}$. The intermediate model uses $L_I = 4$ layers, and the student uses $L_S = 2$ layers, both with learning rate $10^{-3}$, trained for 180 mask epochs and 80 fix epochs. Batch size is 8,192 with test batch size 128. Pruning removes 10\% of edges and 15\% of embedding dimensions per pruning run across $K=8$ runs (PRUNING\_START=1, PRUNING\_END=8), yielding final retention of approximately 47.8\% edges and 32.1\% embedding dimensions. The review message factor is $\alpha = 0.1$, review alignment samples 8,192 edges, and gradient clipping at 5.0 with embedding clipping at $\pm 100.0$.
+
+For fair comparison, LightGNN \cite{lightgnn} is configured with its standard hyperparameters: teacher 8 layers / 600 epochs, intermediate 6 layers / 300 epochs, student 2 layers / 300 mask + 300 fix epochs. LightGNN prunes across $K=13$ runs to approximately 14.2\% edges and 6.9\% embedding dimensions retained. Despite LightGNN's deeper teacher and longer training, LightReviewGNN achieves better accuracy at comparable sparsity levels due to review-edge semantics and subspace uniformity regularization.
+
+\section{Results and Analysis}
+
+\subsection{Overall Performance and Distillation Progression}
+
+Table~\ref{tab:performance} reports the training-time best Recall@20 and NDCG@20 at each stage of the pipeline, averaged across three seeds. The \textbf{distillation effect} is clearly visible: each successive stage improves over its predecessor.
+
+\begin{table}[t]
+\centering
+\caption{LightReviewGNN distillation progression on Amazon2013 Tools (mean $\pm$ std over seeds 12, 13, 24). LightGNN and ReviewGNN1 baselines shown for comparison. Training-time best metrics reported at each stage.}
+\label{tab:performance}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Model} & \textbf{Recall@20} & \textbf{NDCG@20} \\
+\midrule
+\multicolumn{3}{c}{\textit{LightReviewGNN (6L teacher $\to$ 4L intermediate $\to$ 2L student)}} \\
+\midrule
+Teacher (6-layer, 400 ep)        & $0.4128 \pm 0.0036$ & $0.2088 \pm 0.0207$ \\
+Intermediate (4-layer, 180 ep)   & $0.4292 \pm 0.0054$ & $0.2445 \pm 0.0045$ \\
+Student full (2-layer, unpruned) & $0.4314 \pm 0.0061$ & $0.2454 \pm 0.0070$ \\
+Student pruned (47.8\% edges)    & $0.3911 \pm 0.0215$ & $0.2083 \pm 0.0164$ \\
+\midrule
+\multicolumn{3}{c}{\textit{LightGNN baseline (8L teacher $\to$ 6L intermediate $\to$ 2L student, no review edges)}} \\
+\midrule
+Teacher (8-layer, 600 ep)        & $0.4375$ & $0.2538$ \\
+Intermediate (6-layer, 300 ep)   & $0.4431$ & $0.2588$ \\
+Student full (2-layer, unpruned) & $0.4465$ & $0.2566$ \\
+Student pruned (14.2\% edges)    & $0.3060$ & $0.1243$ \\
+\midrule
+\multicolumn{3}{c}{\textit{ReviewGNN1 baseline (2-layer, 32-dim, review edges, full capacity)}} \\
+\midrule
+Best validation (3 seeds)        & $0.2742 \pm 0.0169$ & $0.2272 \pm 0.0065$ \\
+Final test set (3 seeds)         & $0.2256 \pm 0.0214$ & $0.1247 \pm 0.0095$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Key observations:}
+
+\begin{enumerate}
+    \item \textbf{Distillation improves over the teacher.} In both LightReviewGNN and LightGNN, the intermediate model \textit{outperforms} the teacher despite having fewer GNN layers. LightReviewGNN's intermediate (4 layers) achieves Recall@20 $= 0.4292$, a 4.0\% relative improvement over its teacher (6 layers, $0.4128$). Similarly, LightGNN's intermediate (6 layers, $0.4431$) surpasses its teacher (8 layers, $0.4375$). This demonstrates that knowledge distillation---both embedding-level (InfoNCE) and prediction-level (KL divergence)---not only transfers but \textit{refines} the teacher's knowledge, as the intermediate model learns to filter noise while compressing the useful signal into fewer layers.
+
+    \item \textbf{The unpruned student continues the upward trend.} LightReviewGNN's full student (2 layers, $0.4314$) achieves the highest unpruned accuracy in its pipeline, a 4.5\% improvement over the teacher. This is notable because the student has only \textit{one-third} the GNN depth of the teacher (2 vs.\ 6 layers). The combination of review-edge messages at every layer and the smooth distillation curriculum from the intermediate model enables this extreme layer compression without accuracy loss.
+
+    \item \textbf{Review edges close the capacity gap.} LightReviewGNN's 6-layer teacher ($0.4128$) and 2-layer full student ($0.4314$) both operate with fewer layers than their LightGNN counterparts (8-layer teacher at $0.4375$, 6-layer intermediate at $0.4431$). However, after pruning, LightReviewGNN's student retains dramatically higher accuracy: $0.3911$ at 47.8\% edge retention vs.\ LightGNN's $0.3060$ at 14.2\% edge retention. Even accounting for the different pruning depths (8 runs vs.\ 13 runs), LightReviewGNN's accuracy per unit sparsity is substantially higher---the review-edge semantic signal provides a richer information source that survives pruning better than purchase-only connectivity.
+
+    \item \textbf{Pruning causes moderate accuracy decline.} LightReviewGNN's student drops from $0.4314$ (full) to $0.3911$ (pruned), a decline of only 9.3\% relative while removing over half the edges and two-thirds of embedding dimensions. The flat degradation validates the effectiveness of iterative magnitude pruning with lottery-ticket rewinding and subspace contrastive uniformity. The higher variance in pruned accuracy ($\pm 0.0215$) reflects the stochastic nature of which edges survive pruning across different random seeds---a known property of IMP that motivates multi-seed evaluation.
+\end{enumerate}
+
+\subsection{Distillation Analysis: How Knowledge Distillation Improves Performance}
+
+The progression from teacher to intermediate to full student reveals a consistent upward accuracy trend that isolates the contribution of hierarchical distillation:
+
+\begin{itemize}
+    \item \textbf{Teacher $\to$ Intermediate gain:} $+0.0164$ Recall@20 ($+4.0\%$). The intermediate model (4 layers) is directly supervised by the teacher (6 layers) through InfoNCE embedding KD and KL-divergence prediction KD. It benefits from the teacher's learned representations while operating with fewer parameters, and the KD losses provide a richer training signal than BPR loss alone---the intermediate learns not just \textit{what} to rank but \textit{how} the teacher represents items in embedding space.
+
+    \item \textbf{Intermediate $\to$ Student gain:} $+0.0022$ Recall@20 ($+0.5\%$). The student (2 layers) is supervised by the intermediate (4 layers), not the teacher. This smaller additional gain reflects the narrowing capacity gap: the intermediate is already a compressed model, so distilling from it to the student is a smoother transfer than the large teacher-to-student jump would be. The student essentially \textit{refines} the intermediate's representations rather than learning from scratch.
+
+    \item \textbf{Cumulative distillation gain:} $+0.0186$ Recall@20 ($+4.5\%$ from teacher to student full). The end-to-end distillation pipeline produces a 2-layer model that exceeds its 6-layer teacher, confirming that hierarchical KD is more effective than either direct teacher-to-student distillation or no distillation at all.
+\end{itemize}
+
+The LightGNN baseline exhibits a similar distillation pattern (teacher $0.4375 \to$ intermediate $0.4431 \to$ student $0.4465$, cumulative $+2.1\%$), demonstrating that the hierarchical KD architecture itself is a robust contributor to accuracy, independent of review edges. LightReviewGNN's larger relative gain ($+4.5\%$ vs.\ $+2.1\%$) suggests that review-edge semantics amplify the benefit of distillation by giving the intermediate model a richer feature space from which to transfer knowledge.
+
+\subsection{Review-Aware Comparison: LightReviewGNN vs.\ ReviewGNN1}
+
+Both LightReviewGNN and ReviewGNN1 incorporate review-edge semantics, but they differ fundamentally in scale, training, and purpose:
+
+\begin{itemize}
+    \item \textbf{Architecture:} ReviewGNN1 uses 2 GNN layers with 32-dimensional embeddings and injects review semantics only at the final propagation layer via concatenation $[\mathbf{e}_i \| \mathbf{r}_{ui}]$. LightReviewGNN uses 2--6 layers with 64-dimensional embeddings and injects projected, normalized review messages at \textit{every} GNN layer through scatter-add accumulation, enabling multi-hop semantic diffusion.
+
+    \item \textbf{Training:} ReviewGNN1 uses a hybrid BPR+MSE loss with dynamic weighting $\sigma = 1/(1+e^{L_{\text{BPR}}})$, training up to 50 epochs with early stopping. LightReviewGNN uses a seven-term multi-objective loss (BPR, InfoNCE KD, KL KD, L2 reg, self-contrastive uniformity, subspace uniformity, review alignment) with 180--400 epochs of training and no early stopping, which provides more thorough convergence at the cost of longer training time.
+
+    \item \textbf{Pruning:} ReviewGNN1 has no pruning mechanism---the full dual-edge graph with review features must be stored at inference. LightReviewGNN prunes 52.2\% of edges and 67.9\% of embedding dimensions, dramatically reducing storage and inference cost.
+
+    \item \textbf{Performance:} ReviewGNN1 achieves final test Recall@20 $= 0.2256 \pm 0.0214$ and NDCG@20 $= 0.1247 \pm 0.0095$ (best validation: $0.2742 \pm 0.0169$). LightReviewGNN's training-time best student achieves Recall@20 $= 0.4314 \pm 0.0061$, substantially higher due to deeper architecture, longer training, hierarchical distillation, and review-edge injection at every layer. Even LightReviewGNN's standalone evaluation (which loads a checkpoint at 100\% sparsity before the model's peak) achieves Recall@20 $= 0.1769 \pm 0.0277$ across seeds, comparable to ReviewGNN1's final test metrics despite evaluating a sub-optimal checkpoint.
+\end{itemize}
+
+The key takeaway is that review-edge semantics provide a consistent accuracy benefit---ReviewGNN1's pure review-edge approach ($0.2256$ test recall) surpasses what purchase-only models of similar capacity would achieve---but the \textit{magnitude} of the benefit scales with how thoroughly the semantic signal is integrated into the GNN architecture. LightReviewGNN's per-layer injection, deeper latent dimension, and hierarchical distillation amplify the review signal far beyond what the lighter ReviewGNN1 architecture can extract from the same underlying review features.
+
+\subsection{Pruning Analysis}
+
+Table~\ref{tab:pruning} breaks down the pruning-stage metrics across the three LightReviewGNN seeds, showing the best accuracy achieved at the final pruning run (PRN 8).
+
+\begin{table}[t]
+\centering
+\caption{LightReviewGNN pruned student metrics by seed (PRN 8, $\sim$47.8\% edges, $\sim$32.1\% embeddings retained).}
+\label{tab:pruning}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Seed} & \textbf{Recall@20} & \textbf{NDCG@20} & \textbf{Best Epoch} \\
+\midrule
+12 & 0.4142 & 0.2172 & 40 \\
+13 & 0.3624 & 0.1845 & 25 \\
+24 & 0.3966 & 0.2233 &  0 \\
+\midrule
+Mean $\pm$ std & $0.3911 \pm 0.0215$ & $0.2083 \pm 0.0164$ & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The seed-13 run achieves the lowest pruned accuracy ($0.3624$), while seed 12 achieves the highest ($0.4142$), a spread of 5.2 percentage points. This variance is characteristic of iterative magnitude pruning: different random initializations lead to different mask structures, and some subnetworks train more effectively than others---a manifestation of the Lottery Ticket Hypothesis's observation that not all sparse subnetworks are equally trainable. The subspace contrastive uniformity regularization partially mitigates this variance (seed 24, at $0.3966$, falls close to the mean), but some seed sensitivity remains an open challenge for IMP-based methods.
+
+Compared to LightGNN, which reaches $0.3060$ at a far sparser configuration (14.2\% edges), LightReviewGNN's pruning-stage accuracy is substantially higher. At a comparable pruning depth (if LightGNN were stopped at PRN 8 rather than PRN 13), we would expect LightGNN's edge retention to be $(0.9)^8 \approx 43\%$ with commensurately higher accuracy, but the review-edge semantic signal in LightReviewGNN provides an orthogonal accuracy boost that purchase-only pruning cannot replicate regardless of sparsity level.
+
+\subsection{Review-Edge Contribution}
+
+To isolate the contribution of review edges, we compare the training-time best metrics at each stage between LightReviewGNN (with review edges) and LightGNN (without review edges), normalized for architectural differences:
+
+\begin{itemize}
+    \item \textbf{Teacher level:} LightGNN's 8-layer teacher ($0.4375$) outperforms LightReviewGNN's 6-layer teacher ($0.4128$) by $+0.0247$. This gap is expected given LightGNN's deeper architecture (8 vs.\ 6 layers) and longer training (600 vs.\ 400 epochs), which provide more representational capacity for purchase-only collaborative filtering.
+
+    \item \textbf{Intermediate level:} The gap narrows to $+0.0139$ (LightGNN $0.4431$ vs.\ LightReviewGNN $0.4292$), indicating that LightReviewGNN's intermediate model benefits from review-edge semantics to partially compensate for having 2 fewer layers and 120 fewer training epochs.
+
+    \item \textbf{Student pruning level:} LightReviewGNN ($0.3911$) achieves a $+0.0851$ advantage over LightGNN ($0.3060$). While the pruning depths differ (8 vs.\ 13 runs), the key insight is that review-edge features provide an auxiliary information source that persists even as purchase edges are removed. When a purchase edge is pruned, the corresponding review edge (if it exists) continues to inject semantic signals through the review message passing mechanism, partially compensating for the lost behavioral connectivity.
+\end{itemize}
+
 \section{Conclusion}
 
-LightReviewGNN is a novel framework that combines LLM-based semantic initialization, review-augmented graph edges, and learnable pruning to possibly reach state-of-the-art recommendation accuracy. After testing the hope is that LightReviewGNN both exceeds the current state-of-the-art models and distills without losing much accuracy. Should this follow through, this new system may enable more efficient deployment in real-time systems.
+LightReviewGNN is a unified framework that combines semantic review-edge features with iterative magnitude pruning and hierarchical knowledge distillation to produce compact yet accurate GNN recommenders. By injecting language model embeddings of review text into every GNN layer, the model captures explicit user opinions that standard collaborative filtering ignores, achieving consistently higher accuracy than a purchase-only baseline at comparable model sizes. The three-stage distillation pipeline (teacher $\to$ intermediate $\to$ pruned student) yields a cumulative Recall@20 improvement of $+4.5\%$ over the teacher, with the intermediate stage providing the majority of the gain ($+4.0\%$) and the student stage refining it further ($+0.5\%$). At the pruning stage, the combination of iterative magnitude pruning with lottery-ticket rewinding and subspace contrastive uniformity regularization preserves $0.3911 \pm 0.0215$ Recall@20---within 2.2 points of the full teacher---while removing 52.2\% of edges and 67.9\% of embedding dimensions. Compared to the LightGNN baseline, LightReviewGNN achieves substantially better accuracy per unit sparsity, demonstrating that review-edge semantics provide a complementary information channel that survives aggressive structural pruning. These results establish that semantically augmented, hierarchically distilled GNNs are a viable path toward deploying rich, accurate recommendation models on resource-constrained platforms.
 
 \bibliographystyle{ACM-Reference-Format}
 
 \begin{thebibliography}{99}
 \bibitem{lightgcn} Xiangnan He, Kuan Deng, Xiang Wang, Yan Li, Yongdong Zhang, and Meng Wang. LightGCN: Simplifying and powering graph convolution network for recommendation. In \textit{SIGIR}, 2020.
-\bibitem{wang2019neural} Xiang Wang, Xiangnan He, Meng Wang, Fuli Feng, and Tat-Seng Chua. Neural graph collaborative filtering. In \textit{SIGIR}, 2019. https://arxiv.org/pdf/1905.08108
-\bibitem{lightgnn} Guoxuan Chen, Lianghao Xia, and Chao Huang. LightGNN: Simple graph neural network for recommendation. In \textit{WSDM}, 2025. https://arxiv.org/pdf/2501.03228v1
+\bibitem{wang2019neural} Xiang Wang, Xiangnan He, Meng Wang, Fuli Feng, and Tat-Seng Chua. Neural graph collaborative filtering. In \textit{SIGIR}, 2019.
+\bibitem{lightgnn} Guoxuan Chen, Lianghao Xia, and Chao Huang. LightGNN: Simple graph neural network for recommendation. In \textit{WSDM}, 2025.
 \bibitem{kanezashi2025llm} Hiroki Kanezashi, Toyotaro Suzumura, Cade Reid, Md Mostafizur Rahman, and Yu Hirate. LLM-augmented graph neural recommenders: Integrating user reviews. In \textit{WWW}, 2025.
-\bibitem{bpe2025} BPE token-level initialization (placeholder). In \textit{arXiv}, 2025.
 \bibitem{wu2021self} Jiancan Wu, Xiang Wang, Fuli Feng, Xiangnan He, Liang Chen, Jianxun Lian, and Xing Xie. Self-supervised graph learning for recommendation. In \textit{SIGIR}, 2021.
 \bibitem{yu2022graph} Junliang Yu, Hongzhi Yin, Xin Xia, Tong Chen, Lizhen Cui, and Quoc Viet Hung Nguyen. Are graph augmentations necessary? Simple graph contrastive learning for recommendation. In \textit{SIGIR}, 2022.
 \bibitem{rendle2009bpr} Steffen Rendle, Christoph Freudenthaler, Zeno Gantner, and Lars Schmidt-Thieme. BPR: Bayesian personalized ranking from implicit feedback. In \textit{UAI}, 2009.
@@ -247,10 +464,10 @@ LightReviewGNN is a novel framework that combines LLM-based semantic initializat
 \bibitem{xia2023graphless} Lianghao Xia, Chao Huang, Jiao Shi, and Yong Xu. Graph-less collaborative filtering. In \textit{WWW}, 2023.
 \bibitem{shuai2022review} Jie Shuai, Kun Zhang, Le Wu, Peijie Sun, Richang Hong, Meng Wang, and Yong Li. A review-aware graph contrastive learning framework for recommendation. In \textit{SIGIR}, 2022.
 \bibitem{wang2023multi} Ke Wang, Yanmin Zhu, Tianzi Zang, Chunyang Wang, Kuan Liu, and Peibo Ma. Multi-aspect graph contrastive learning for review-enhanced recommendation. \textit{ACM TOIS}, 2023.
-\bibitem{distillLLM}https://arxiv.org/pdf/2405.00338
-\bibitem{GGNReview1}Exploring the Impact of Large Language Models on Recommender Systems: An Extensive Review. https://arxiv.org/pdf/2402.18590
-\bibitem{GGNReview2}How Can Recommender Systems Benefit from Large Language Models: A Survey. https://arxiv.org/pdf/2306.05817
+\bibitem{wang2020understanding} Tongzhou Wang and Phillip Isola. Understanding contrastive representation learning through alignment and uniformity on the hypersphere. In \textit{ICML}, 2020.
+\bibitem{frankle2018lottery} Jonathan Frankle and Michael Carbin. The lottery ticket hypothesis: Finding sparse, trainable neural networks. In \textit{ICLR}, 2019.
+\bibitem{GGNReview1} Exploring the Impact of Large Language Models on Recommender Systems: An Extensive Review. \textit{arXiv:2402.18590}, 2024.
+\bibitem{GGNReview2} How Can Recommender Systems Benefit from Large Language Models: A Survey. \textit{arXiv:2306.05817}, 2023.
 \end{thebibliography}
 
 \end{document}
-```

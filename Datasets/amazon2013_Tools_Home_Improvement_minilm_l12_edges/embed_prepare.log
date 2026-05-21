@@ -1,0 +1,23 @@
+Loaded 409,499 reviews with text from /workspace/reviewgnn/data/amazon2013/Tools_&_Home_Improvement.txt.gz
+k-core 1: users 283,514->7,092, items 51,004->14,999, reviews 409,499->58,909
+k-core 2: users 6,894->5,385, items 10,994->3,171, reviews 58,909->40,513
+k-core 3: users 5,292->3,274, items 3,171->2,818, reviews 40,513->33,791
+k-core 4: users 3,273->3,108, items 2,814->2,136, reviews 33,791->31,092
+k-core 5: users 3,107->2,738, items 2,136->2,069, reviews 31,092->29,578
+k-core 6: users 2,738->2,682, items 2,067->1,906, reviews 29,578->28,779
+k-core 7: users 2,682->2,576, items 1,906->1,871, reviews 28,779->28,252
+k-core 8: users 2,576->2,553, items 1,871->1,806, reviews 28,252->27,916
+k-core 9: users 2,553->2,511, items 1,806->1,794, reviews 27,916->27,707
+k-core 10: users 2,511->2,502, items 1,794->1,773, reviews 27,707->27,590
+k-core 11: users 2,502->2,484, items 1,773->1,769, reviews 27,590->27,502
+k-core 12: users 2,484->2,480, items 1,769->1,764, reviews 27,502->27,467
+k-core 13: users 2,480->2,476, items 1,764->1,763, reviews 27,467->27,447
+k-core 14: users 2,476->2,476, items 1,763->1,761, reviews 27,447->27,439
+k-core 15: users 2,476->2,473, items 1,761->1,761, reviews 27,439->27,427
+k-core 16: users 2,473->2,473, items 1,761->1,758, reviews 27,427->27,415
+k-core 17: users 2,473->2,473, items 1,758->1,758, reviews 27,415->27,415
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Loading weights:   0%|          | 0/199 [00:00<?, ?it/s]Loading weights: 100%|██████████| 199/199 [00:00<00:00, 7004.65it/s]
+Embedding chunks:   0%|          | 0/20335 [00:00<?, ?it/s]Embedding chunks: 100%|██████████| 20335/20335 [00:10<00:00, 2008.62it/s]Embedding chunks: 100%|██████████| 20335/20335 [00:10<00:00, 2008.59it/s]
+Saved embeddings to /workspace/reviewgnn/runs/amazon2013_Tools_Home_Improvement_minilm_l12_edges/review_embeddings_minilm_l12.npy
+Saved Amazon 2013 ReviewGNN bundle to /workspace/reviewgnn/runs/amazon2013_Tools_Home_Improvement_minilm_l12_edges: 2,473 users, 1,758 items, 20,335 train, 3,540 val, 3,540 test, edge_dim=384
